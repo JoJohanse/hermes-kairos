@@ -710,6 +710,12 @@ describe('sidecar HTTP hardening + contract (F3/F8/F10)', () => {
 describe('explicit sidecar launch (argv implies enabled)', () => {
   const disabledConfig = () => ({
     ...RUNTIME_CONFIG,
+    jev: {
+      apiKey: '',
+      baseURL: 'https://api.commandcode.ai/provider/v1/systemone',
+      model: 'typesafe/jev',
+      requestTimeoutMs: 2000,
+    },
     hermesBridge: {
       enabled: false,
       port: 8671,

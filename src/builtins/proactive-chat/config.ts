@@ -27,6 +27,7 @@ import { DEFAULT_PERSONA_SYSTEM_PROMPT } from './prompts.js';
 import type {
   ProactiveChatResolvedConfig,
   ProactiveDeliveryMode,
+  ProactiveGateMode,
   ProactiveTimeWindow,
 } from './types.js';
 
@@ -71,6 +72,7 @@ export const DEFAULT_PROACTIVE_CHAT: ProactiveChatConfig = {
     noSendAfterActivityMinutes: 5,
     quietHours: { start: '23:30', end: '07:00' },
     timeWindows: [...DEFAULT_TIME_WINDOWS],
+    gate: { mode: 'score', jevThreshold: 0.6 },
   },
   emotion: {
     ...DEFAULT_EMOTION_DYNAMICS,
@@ -197,6 +199,21 @@ function proactiveDeliveryModeFrom(
   return fallback;
 }
 
+/** Parse a gate mode (`score` | `jev`). */
+function proactiveGateModeFrom(
+  source: Record<string, unknown>,
+  key: string,
+  fallback: ProactiveGateMode,
+  warn: ConfigWarnHandler,
+  field: string,
+): ProactiveGateMode {
+  const value = source[key];
+  if (value === undefined) return fallback;
+  if (value === 'score' || value === 'jev') return value;
+  warn({ field, value, reason: "expected 'score' or 'jev'; using default" });
+  return fallback;
+}
+
 /**
  * Resolve the raw user-provided `proactiveChat` slice into the full plugin
  * configuration.
@@ -242,6 +259,7 @@ export function resolveProactiveChatConfig(
   const persistence = asObject(root['persistence']);
   const delivery = asObject(root['delivery']);
   const quietHours = asObject(decision['quietHours']);
+  const gate = asObject(decision['gate']);
 
   const intervalMs = fieldWithDeprecatedFallback(
     {
@@ -320,6 +338,33 @@ export function resolveProactiveChatConfig(
     warn,
     'decision.cooldownMinutes',
   );
+  // `jevThreshold` is a probability: values outside [0, 1] are unusable, so they
+  // warn and fall back to the default (matching the "invalid field" contract).
+  const gateMode = proactiveGateModeFrom(
+    gate,
+    'mode',
+    defaults.decision.gate.mode,
+    warn,
+    'decision.gate.mode',
+  );
+  const jevThresholdValue = numberField(
+    gate,
+    'jevThreshold',
+    defaults.decision.gate.jevThreshold,
+    warn,
+    'decision.gate.jevThreshold',
+  );
+  const jevThresholdInRange = jevThresholdValue >= 0 && jevThresholdValue <= 1;
+  warnIf(
+    warn,
+    'decision.gate.jevThreshold',
+    jevThresholdValue,
+    !jevThresholdInRange,
+    'must be within [0, 1]; using default',
+  );
+  const jevThreshold = jevThresholdInRange
+    ? jevThresholdValue
+    : defaults.decision.gate.jevThreshold;
 
   // Semantic checks: values may still be honored, but warn loudly.
   warnIf(
@@ -416,6 +461,10 @@ export function resolveProactiveChatConfig(
         ),
       },
       timeWindows: timeWindowsFrom(decision['timeWindows'], defaults.decision.timeWindows),
+      gate: {
+        mode: gateMode,
+        jevThreshold,
+      },
     },
     emotion: {
       decayRatePerHour: numberField(

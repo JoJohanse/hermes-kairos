@@ -4,6 +4,8 @@ import { EventBus } from '../core/event-bus.js';
 import { SessionManager } from '../core/session-manager.js';
 import { JsonStore } from '../core/storage.js';
 import type { Message } from '../core/types.js';
+import { CommandcodeJevProvider } from '../jev/commandcode.js';
+import type { JevProvider } from '../jev/types.js';
 import type { LLMProvider } from '../llm/types.js';
 import { PluginRegistry } from '../plugins/registry.js';
 import { Scheduler } from '../scheduler/scheduler.js';
@@ -28,6 +30,8 @@ export interface KernelEvents extends EventMap {
 /** Minimal runtime configuration surface required by the kernel. */
 export interface RuntimeConfig {
   llm: { baseURL: string; apiKey: string; model: string };
+  /** Optional Jev settings; a non-empty `apiKey` enables the provider. */
+  jev?: { baseURL: string; apiKey: string; model: string; requestTimeoutMs: number };
   /** Optional storage location for plugin JSON state. */
   storage?: { dataDir: string };
   plugins: Record<string, unknown>;
@@ -56,6 +60,12 @@ export class HermesRuntime {
   readonly storage: JsonStore;
   readonly config: RuntimeConfig;
 
+  /**
+   * Jev provider built from `config.jev`, or `undefined` when no API key is
+   * configured. Handed to plugins via {@link PluginContext.jev}.
+   */
+  readonly #jev: JevProvider | undefined;
+
   #started = false;
   #startedAt: number | null = null;
 
@@ -68,6 +78,16 @@ export class HermesRuntime {
       dataDir: options.config.storage?.dataDir ?? DEFAULT_STORAGE_DATA_DIR,
     });
     this.llm = options.llm;
+    const jev = options.config.jev;
+    this.#jev =
+      jev !== undefined && jev.apiKey !== ''
+        ? new CommandcodeJevProvider({
+            baseURL: jev.baseURL,
+            apiKey: jev.apiKey,
+            model: jev.model,
+            requestTimeoutMs: jev.requestTimeoutMs,
+          })
+        : undefined;
     this.plugins = new PluginRegistry({
       onError: ({ plugin, error }) => {
         this.eventBus.emit('plugin:error', { plugin, error });
@@ -121,6 +141,7 @@ export class HermesRuntime {
       sessions: this.sessions,
       scheduler: this.scheduler,
       llm: this.llm,
+      jev: this.#jev,
       storage: this.storage,
       config: this.config.plugins,
       send: (sessionId, content) => this.send(sessionId, content),

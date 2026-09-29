@@ -11,12 +11,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SessionManager } from '../../core/session-manager.js';
 import type { Message, Session } from '../../core/types.js';
+import { MockJevProvider } from '../../jev/mock.js';
+import type { JevProvider } from '../../jev/types.js';
 import type { CompletionRequest, CompletionResult, LLMProvider } from '../../llm/types.js';
 import { resolveProactiveChatConfig } from './config.js';
 import { buildContextBundle, type ContextBundle } from './context.js';
 import { DelayedQueue } from './delayed-queue.js';
 import { applyUserMessageCoupling, EmotionStore } from './emotion.js';
 import { Heartbeat, type HeartbeatDeps, type HeartbeatEvents } from './heartbeat.js';
+import type { JevAuditEntry, JevAuditSink } from './jev-audit.js';
 import { EMOTION_ASSESSMENT_INSTRUCTION } from './prompts.js';
 import type { DecisionBreakdown, EmotionState, HeldStub, ProactiveDeliveryHandler } from './types.js';
 
@@ -55,6 +58,15 @@ function holdSlice(overrides: Record<string, unknown> = {}): Record<string, unkn
     },
     ...overrides,
   };
+}
+
+/** Add a `decision.gate` block to a slice without clobbering its thresholds. */
+function withGate(
+  base: Record<string, unknown>,
+  gate: Record<string, unknown> = { mode: 'jev', jevThreshold: 0.6 },
+): Record<string, unknown> {
+  const decision = { ...(base['decision'] as Record<string, unknown>), gate };
+  return { ...base, decision };
 }
 
 interface Deferred<T> {
@@ -107,6 +119,16 @@ function makeStub(sessionId: string, at: number, score: number): HeldStub {
   return { sessionId, enqueuedAt: at, scoreAtEnqueue: score, breakdown: stubBreakdown(score) };
 }
 
+/** A choice answer with a single dominant option. */
+function choiceAnswer(choice: string, probability: number) {
+  return {
+    type: 'choice' as const,
+    choice,
+    probabilities: { [choice]: probability },
+    confidence: 0.9,
+  };
+}
+
 interface SentMessage {
   sessionId: string;
   content: string;
@@ -134,6 +156,10 @@ interface HarnessOptions {
   realBundle?: boolean;
   /** Replaces the real queue (e.g. to force a rejected enqueue). */
   queueOverride?: HeartbeatDeps['queue'];
+  /** Optional Jev provider wired into the pipeline. */
+  jev?: JevProvider;
+  /** Optional audit sink capturing Jev records. */
+  audit?: JevAuditSink;
   /** Clock advance performed by the default `send` (late-clock assertions). */
   sendClockAdvanceMs?: number;
   /**
@@ -201,6 +227,8 @@ function makeHarness(options: HarnessOptions = {}): Harness {
       },
     },
     llm,
+    jev: options.jev,
+    audit: options.audit,
     bundle:
       options.bundle ??
       (options.realBundle
@@ -704,5 +732,266 @@ describe('Heartbeat (per-session pipeline)', () => {
     expect(eventsOf(assess, 'proactive:skipped')).toEqual([
       { sessionId: assessSession.id, reason: 'below_threshold' },
     ]);
+  });
+
+  describe('Jev gate', () => {
+    it('never consults Jev on a guardrail veto', async () => {
+      const jev = new MockJevProvider({ results: { answers: {} } });
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(23, 0) });
+      const session = h.userSession('goodnight');
+
+      await h.tick(session, atLocal(23, 45));
+
+      expect(jev.requests).toHaveLength(0);
+      expect(eventsOf(h, 'proactive:skipped')[0]?.reason).toBe('quiet_hours');
+    });
+
+    it('never consults Jev when the legacy score is a skip', async () => {
+      const jev = new MockJevProvider({ results: { answers: {} } });
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(14, 0) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(22, 20));
+
+      // Fresh score 0.27 < holdThreshold 0.3.
+      expect(jev.requests).toHaveLength(0);
+      expect(eventsOf(h, 'proactive:skipped')[0]?.reason).toBe('below_threshold');
+    });
+
+    it('overrides a HOLD to GENERATE when Jev initiates above the threshold', async () => {
+      const jev = new MockJevProvider({
+        results: { answers: { gate: choiceAnswer('initiate', 0.9) } },
+      });
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+
+      expect(jev.requests).toHaveLength(1); // exactly one judge per tick
+      expect(h.llm.complete).toHaveBeenCalledTimes(1);
+      expect(h.sent).toEqual([{ sessionId: session.id, content: 'stub thought' }]);
+      expect(eventsOf(h, 'proactive:thought')).toHaveLength(1);
+      expect(eventsOf(h, 'proactive:held')).toHaveLength(0);
+      expect(h.queue.size(session.id)).toBe(0);
+    });
+
+    it('delivers a held stub when a later tick gates generate below the send threshold', async () => {
+      const jev = new MockJevProvider({
+        results: [
+          { answers: { gate: choiceAnswer('defer', 0.4) } }, // tick 1: hold
+          { answers: { gate: choiceAnswer('initiate', 0.9) } }, // tick 2: generate
+        ],
+      });
+      const entries: JevAuditEntry[] = [];
+      const audit: JevAuditSink = { append: (record) => entries.push(record) };
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, audit, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+      expect(h.queue.size(session.id)).toBe(1);
+      expect(h.sent).toHaveLength(0);
+
+      // Deterministic score stays 0.54 (< 0.6), so only the gate can promote.
+      await h.tick(session, atLocal(18, 40));
+
+      expect(h.sent).toEqual([{ sessionId: session.id, content: 'stub thought' }]);
+      expect(eventsOf(h, 'proactive:thought')).toHaveLength(1);
+      expect(h.queue.size(session.id)).toBe(0);
+      // The audit records the outcome that actually happened (generate), even
+      // though the legacy band would have held.
+      expect(entries).toHaveLength(2);
+      expect(entries[1]?.mappedOutcome).toBe('generate');
+      expect(entries[1]?.legacyOutcome).toBe('hold');
+    });
+
+    it('keeps a deterministically-promotable stub queued when the gate says silent', async () => {
+      const jev = new MockJevProvider({
+        results: { answers: { gate: choiceAnswer('silent', 0.95) } },
+      });
+      const h = makeHarness({ slice: withGate(generateSlice()), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+      h.clock.nowMs = atLocal(12, 20);
+      h.queue.enqueue(makeStub(session.id, atLocal(12, 20), 0.5));
+
+      // Legacy score is above sendThreshold, so the score band would promote —
+      // but the gate verdict wins and the stub stays queued.
+      await h.tick(session, atLocal(12, 30));
+
+      expect(jev.requests).toHaveLength(1);
+      expect(h.llm.complete).not.toHaveBeenCalled();
+      expect(h.sent).toHaveLength(0);
+      expect(eventsOf(h, 'proactive:thought')).toHaveLength(0);
+      expect(h.queue.size(session.id)).toBe(1);
+    });
+
+    it('sends one batched gate judgment with plain state facts', async () => {
+      const jev = new MockJevProvider({
+        results: { answers: { gate: choiceAnswer('initiate', 0.9) } },
+      });
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hello world');
+
+      await h.tick(session, atLocal(18, 30));
+
+      const request = jev.requests[0];
+      expect(Object.keys(request?.questions ?? {})).toEqual(['gate']);
+      expect(request?.questions['gate']?.type).toBe('choice');
+      expect(request?.state).toEqual({
+        idleMinutes: 480,
+        lastValence: expect.any(Number),
+        lastArousal: expect.any(Number),
+        socialNeed: expect.any(Number),
+        hourOfDay: 18,
+        heldStubCount: 0,
+        sendsLastHour: 0,
+        sendsToday: 0,
+        maxPerHour: 2,
+        maxPerDay: 8,
+        recentUserMessage: 'hello world',
+      });
+    });
+
+    it('maps a Jev defer to a contentless HOLD stub with no LLM call', async () => {
+      const jev = new MockJevProvider({
+        results: { answers: { gate: choiceAnswer('defer', 0.4) } },
+      });
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+
+      expect(jev.requests).toHaveLength(1);
+      expect(h.llm.complete).not.toHaveBeenCalled();
+      expect(h.sent).toHaveLength(0);
+      expect(eventsOf(h, 'proactive:held')).toHaveLength(1);
+      expect(h.queue.size(session.id)).toBe(1);
+    });
+
+    it('maps a Jev silent to a skip', async () => {
+      const jev = new MockJevProvider({
+        results: { answers: { gate: choiceAnswer('silent', 0.95) } },
+      });
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+
+      expect(h.llm.complete).not.toHaveBeenCalled();
+      expect(eventsOf(h, 'proactive:skipped')).toEqual([
+        { sessionId: session.id, reason: 'below_threshold' },
+      ]);
+    });
+
+    it('treats an initiate below the threshold as a skip', async () => {
+      const jev = new MockJevProvider({
+        results: { answers: { gate: choiceAnswer('initiate', 0.4) } },
+      });
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+
+      expect(h.sent).toHaveLength(0);
+      expect(eventsOf(h, 'proactive:skipped')).toEqual([
+        { sessionId: session.id, reason: 'below_threshold' },
+      ]);
+    });
+
+    it('fails open to the legacy banding when Jev throws, and survives', async () => {
+      const jev: JevProvider = {
+        judge: async () => {
+          throw new Error('jev down');
+        },
+      };
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await expect(h.tick(session, atLocal(18, 30))).resolves.toBeUndefined();
+
+      expect(eventsOf(h, 'jev:error')).toEqual([{ sessionId: session.id, reason: 'jev down' }]);
+      // The legacy outcome was HOLD, so a stub is still enqueued.
+      expect(eventsOf(h, 'proactive:held')).toHaveLength(1);
+      expect(h.queue.size(session.id)).toBe(1);
+    });
+
+    it('fails open when the judge returns a malformed gate answer', async () => {
+      const jev = new MockJevProvider({ results: { answers: {} } });
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+
+      expect(eventsOf(h, 'jev:error')).toHaveLength(1);
+      expect(eventsOf(h, 'proactive:held')).toHaveLength(1);
+    });
+
+    it('fails open with jev:error on an unknown gate choice', async () => {
+      const jev = new MockJevProvider({ results: { answers: { gate: choiceAnswer('maybe', 0.9) } } });
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+
+      expect(eventsOf(h, 'jev:error')).toHaveLength(1);
+      // Fail-open legacy banding: HOLD, so a stub is still enqueued.
+      expect(eventsOf(h, 'proactive:held')).toHaveLength(1);
+    });
+
+    it('fails open with jev:error when initiate lacks probabilities.initiate', async () => {
+      const jev = new MockJevProvider({
+        results: {
+          answers: {
+            gate: {
+              type: 'choice' as const,
+              choice: 'initiate',
+              probabilities: { silent: 0.9 },
+              confidence: 0.9,
+            },
+          },
+        },
+      });
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+
+      expect(eventsOf(h, 'jev:error')).toHaveLength(1);
+      expect(eventsOf(h, 'proactive:held')).toHaveLength(1);
+    });
+
+    it('appends one audit record for a completed judgment', async () => {
+      const jev = new MockJevProvider({
+        results: { answers: { gate: choiceAnswer('defer', 0.4) } },
+      });
+      const entries: JevAuditEntry[] = [];
+      const audit: JevAuditSink = { append: (record) => entries.push(record) };
+      const h = makeHarness({ slice: withGate(holdSlice()), jev, audit, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+
+      expect(entries).toHaveLength(1);
+      const record = entries[0];
+      expect(record?.sessionId).toBe(session.id);
+      expect(record?.ts).toBe(atLocal(18, 30));
+      expect(record?.questions).toEqual(['gate']);
+      expect(record?.mappedOutcome).toBe('hold');
+      expect(record?.legacyOutcome).toBe('hold');
+      expect(record?.score).toBeCloseTo(0.54, 5);
+      expect(record?.breakdown.intensity).toBeCloseTo(0.6, 5);
+    });
+
+    it('ignores Jev entirely in the default score mode', async () => {
+      const jev = new MockJevProvider({
+        results: { answers: { gate: choiceAnswer('silent', 0.99) } },
+      });
+      const h = makeHarness({ slice: holdSlice(), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+
+      expect(jev.requests).toHaveLength(0);
+      expect(eventsOf(h, 'proactive:held')).toHaveLength(1);
+    });
   });
 });

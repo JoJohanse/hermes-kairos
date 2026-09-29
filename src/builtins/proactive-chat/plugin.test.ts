@@ -1,13 +1,16 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventBus, type EventHandler, type EventMap } from '../../core/event-bus.js';
+import { type ConfigWarning } from '../../config/fields.js';
 import type { RuntimeConfig } from '../../core/runtime.js';
 import { HermesRuntime } from '../../core/runtime.js';
 import { SessionManager } from '../../core/session-manager.js';
 import { JsonStore, type JsonStoreFs } from '../../core/storage.js';
 import type { Message } from '../../core/types.js';
+import { MockJevProvider } from '../../jev/mock.js';
+import type { JevProvider } from '../../jev/types.js';
 import { MockProvider } from '../../llm/mock.js';
 import type { CompletionRequest, CompletionResult, LLMProvider } from '../../llm/types.js';
 import type { PluginContext } from '../../plugins/types.js';
@@ -25,6 +28,7 @@ import {
   PROACTIVE_CHAT_STATE_NAME,
   type ProactiveChatPluginOptions,
 } from './index.js';
+import { JEV_AUDIT_FILE_NAME } from './jev-audit.js';
 import {
   PROACTIVE_CHAT_SNAPSHOT_VERSION,
   type EmotionState,
@@ -245,18 +249,27 @@ interface ContextHandle {
 
 /** Build a PluginContext directly, with an injectable in-memory filesystem. */
 function makePluginContext(
-  options: { bus?: EventBus; fs?: MemoryFs; slice?: Record<string, unknown> } = {},
+  options: {
+    bus?: EventBus;
+    fs?: MemoryFs;
+    slice?: Record<string, unknown>;
+    jev?: JevProvider;
+    /** Storage data dir (also the audit-log directory). Defaults to `data`. */
+    dataDir?: string;
+  } = {},
 ): ContextHandle {
   const bus = options.bus ?? new EventBus();
   const sessions = new SessionManager({ eventBus: bus });
   const scheduler = new Scheduler();
   const fs = options.fs ?? new MemoryFs();
+  const dataDir = options.dataDir ?? 'data';
   const ctx: PluginContext = {
     eventBus: bus,
     sessions,
     scheduler,
     llm: new MockProvider({ response: 'persisted thought' }),
-    storage: new JsonStore({ dataDir: 'data', fs }),
+    jev: options.jev,
+    storage: new JsonStore({ dataDir, fs }),
     config: { proactiveChat: options.slice ?? pluginSlice() },
     send: async (sessionId, content): Promise<Message> => {
       const message = sessions.appendMessage(sessionId, 'agent', content);
@@ -1207,6 +1220,113 @@ describe('ProactiveChatPlugin (integration)', () => {
       expect(plugin.sendTimestamps(session.id)).toHaveLength(1);
 
       await runtime.stop();
+    });
+  });
+
+  describe('Jev gate wiring', () => {
+    const JEV_GATE = { mode: 'jev', jevThreshold: 0.6 };
+
+    /** HOLD-band slice with the Jev gate enabled and persistence off. */
+    function gateSlice(): Record<string, unknown> {
+      const base = holdSlice({ persistence: { enabled: false } });
+      return {
+        ...base,
+        decision: { ...(base['decision'] as Record<string, unknown>), gate: JEV_GATE },
+      };
+    }
+
+    /** A gate answer that would initiate (if consulted). */
+    function initiateChoice() {
+      return {
+        answers: {
+          gate: {
+            type: 'choice' as const,
+            choice: 'initiate',
+            probabilities: { initiate: 0.9 },
+            confidence: 0.9,
+          },
+        },
+      };
+    }
+
+    it('never consults ctx.jev in the default score mode even when it is present', async () => {
+      vi.setSystemTime(new Date(2026, 0, 15, 3, 0, 0));
+      const jev = new MockJevProvider({ results: initiateChoice() });
+      const { ctx, sessions } = makePluginContext({
+        jev,
+        slice: pluginSlice({ persistence: { enabled: false } }),
+      });
+      const plugin = new ProactiveChatPlugin();
+      plugin.init(ctx);
+      const session = sessions.create();
+      sessions.appendMessage(session.id, 'user', 'hi');
+
+      vi.setSystemTime(new Date(2026, 0, 15, 10, 0, 0));
+      await plugin.runOnce();
+
+      expect(jev.requests).toHaveLength(0);
+      plugin.teardown();
+    });
+
+    it('warns and skips the audit log when the gate is enabled without a provider', async () => {
+      vi.setSystemTime(new Date(2026, 0, 15, 3, 0, 0));
+      const dataDir = makeDataDir();
+      const warnings: ConfigWarning[] = [];
+      const { ctx, sessions, bus } = makePluginContext({ slice: gateSlice(), dataDir });
+      const plugin = new ProactiveChatPlugin({ onWarn: (warning) => warnings.push(warning) });
+      plugin.init(ctx);
+
+      expect(warnings.map((warning) => warning.field)).toEqual(['decision.gate.mode']);
+      expect(warnings[0]?.reason).toContain('no provider configured');
+      // Mode is never mutated; the gate simply falls back to score banding.
+      expect(plugin.config?.decision.gate.mode).toBe('jev');
+      expect(existsSync(join(dataDir, JEV_AUDIT_FILE_NAME))).toBe(false);
+
+      // Behavior is legacy: a HOLD-band tick still queues a contentless stub.
+      const held: ProactiveHeldEvent[] = [];
+      bus.on('proactive:held', (payload) => held.push(payload as ProactiveHeldEvent));
+      const session = sessions.create();
+      sessions.appendMessage(session.id, 'user', 'hi');
+      vi.setSystemTime(new Date(2026, 0, 15, 8, 30, 0));
+      await plugin.runOnce();
+
+      expect(held).toHaveLength(1);
+      expect(existsSync(join(dataDir, JEV_AUDIT_FILE_NAME))).toBe(false);
+      plugin.teardown();
+    });
+
+    it('lets an options.jev override win over ctx.jev', async () => {
+      vi.setSystemTime(new Date(2026, 0, 15, 3, 0, 0));
+      const ctxJev = new MockJevProvider({ results: initiateChoice() });
+      const optionsJev = new MockJevProvider({ results: initiateChoice() });
+      const { ctx, sessions } = makePluginContext({ jev: ctxJev, slice: gateSlice() });
+      const plugin = new ProactiveChatPlugin({ jev: optionsJev, jevAudit: { append: () => {} } });
+      plugin.init(ctx);
+      const session = sessions.create();
+      sessions.appendMessage(session.id, 'user', 'hi');
+
+      vi.setSystemTime(new Date(2026, 0, 15, 8, 30, 0));
+      await plugin.runOnce();
+
+      expect(optionsJev.requests).toHaveLength(1);
+      expect(ctxJev.requests).toHaveLength(0);
+      plugin.teardown();
+    });
+
+    it('falls back to ctx.jev when no options override is supplied', async () => {
+      vi.setSystemTime(new Date(2026, 0, 15, 3, 0, 0));
+      const ctxJev = new MockJevProvider({ results: initiateChoice() });
+      const { ctx, sessions } = makePluginContext({ jev: ctxJev, slice: gateSlice() });
+      const plugin = new ProactiveChatPlugin({ jevAudit: { append: () => {} } });
+      plugin.init(ctx);
+      const session = sessions.create();
+      sessions.appendMessage(session.id, 'user', 'hi');
+
+      vi.setSystemTime(new Date(2026, 0, 15, 8, 30, 0));
+      await plugin.runOnce();
+
+      expect(ctxJev.requests).toHaveLength(1);
+      plugin.teardown();
     });
   });
 });

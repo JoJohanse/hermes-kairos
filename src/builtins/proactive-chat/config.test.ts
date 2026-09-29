@@ -21,6 +21,7 @@ const RESOLVED_DEFAULTS = {
     noSendAfterActivityMinutes: 5,
     quietHours: { start: '23:30', end: '07:00' },
     timeWindows: [...DEFAULT_TIME_WINDOWS],
+    gate: { mode: 'score', jevThreshold: 0.6 },
   },
   emotion: {
     decayRatePerHour: 0.1,
@@ -287,5 +288,67 @@ describe('resolveProactiveChatConfig', () => {
     const resolved = resolveProactiveChatConfig({ delivery: { mode: 'nope' } }, { onWarn });
     expect(resolved.delivery).toEqual({ mode: 'self' });
     expect(warnings.map((warning) => warning.field)).toEqual(['delivery.mode']);
+  });
+
+  it('defaults decision.gate to the score mode with no warnings', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveProactiveChatConfig({}, { onWarn });
+    expect(resolved.decision.gate).toEqual({
+      mode: 'score',
+      jevThreshold: 0.6,
+    });
+    expect(warnings).toEqual([]);
+  });
+
+  it('resolves a valid decision.gate section with no warnings', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveProactiveChatConfig(
+      { decision: { gate: { mode: 'jev', jevThreshold: 0.8 } } },
+      { onWarn },
+    );
+    expect(resolved.decision.gate).toEqual({
+      mode: 'jev',
+      jevThreshold: 0.8,
+    });
+    expect(warnings).toEqual([]);
+  });
+
+  it('warns on an invalid gate mode/threshold and falls back to defaults', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveProactiveChatConfig(
+      { decision: { gate: { mode: 'nope', jevThreshold: 'high' } } },
+      { onWarn },
+    );
+    expect(resolved.decision.gate).toEqual({
+      mode: 'score',
+      jevThreshold: 0.6,
+    });
+    expect(warnings.map((warning) => warning.field)).toEqual([
+      'decision.gate.mode',
+      'decision.gate.jevThreshold',
+    ]);
+  });
+
+  it('accepts an in-range jevThreshold without warnings', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveProactiveChatConfig(
+      { decision: { gate: { mode: 'jev', jevThreshold: 0.5 } } },
+      { onWarn },
+    );
+    expect(resolved.decision.gate.jevThreshold).toBe(0.5);
+    expect(warnings).toEqual([]);
+  });
+
+  it('warns on an out-of-range jevThreshold and falls back to the default', () => {
+    for (const value of [7, -1]) {
+      const { warnings, onWarn } = collector();
+      const resolved = resolveProactiveChatConfig(
+        { decision: { gate: { mode: 'jev', jevThreshold: value } } },
+        { onWarn },
+      );
+      expect(resolved.decision.gate.jevThreshold).toBe(0.6);
+      expect(warnings.map((warning) => warning.field)).toEqual(['decision.gate.jevThreshold']);
+      expect(warnings[0]?.value).toBe(value);
+    }
   });
 });

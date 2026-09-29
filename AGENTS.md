@@ -35,6 +35,14 @@
 - `DelayedQueue.rescore` takes the session's single current decision score — a held stub belongs to a session, so a tick scores all of a session's stubs alike
 - Re-init must be idempotent: clear stale counters and unsubscribe before re-subscribing
 
+## src/jev/ (Jev judgment provider — KairosGate)
+
+- Jev is a typed judgment API, not a chat completion: `judge({state, questions})` returns typed answers (`noul`/`choice`/`score`) keyed by question id. `CommandcodeJevProvider` (`commandcode.ts`) POSTs to the commandcode.ai `systemone` endpoint (injectable `fetchImpl`, `AbortSignal.timeout`, 5s budget, no retry); 401/422/429/529 and network/timeout all surface as thrown `Error`s carrying the status + trimmed body. `MockJevProvider` is the deterministic, network-free scripted provider
+- Credentials/endpoint are **kernel** config (`config.jev` → `JEV_API_KEY`/`CMD_API_KEY`); gate **behavior** is plugin config (`plugins.proactiveChat.decision.gate`). The runtime constructs the provider only when `jev.apiKey !== ''` and exposes it as `PluginContext.jev` (optional)
+- New invariants (pinned in `heartbeat.test.ts`): guardrail veto ⇒ **zero** Jev calls; a legacy skip (`score < holdThreshold`) ⇒ zero Jev calls; at most **one** `judge()` per tick; any Jev failure (transport, malformed answer) emits `jev:error` and **fails open** to the legacy score banding — a tick never crashes
+- With `decision.gate.mode: 'jev'` and a provider present, the single batched judgment (`gate` choice) can override the banded outcome: `initiate` ≥ `jevThreshold` → generate, `defer` → hold, `silent`/below-threshold → skip. Default mode `score` adds no await and leaves all legacy behavior byte-identical
+- Audit: one JSONL line per completed judgment at `<storage.dataDir>/jev-audit.jsonl` (`jev-audit.ts`), **separate from** `proactive-chat.json` (append-only, never restored/snapshotted). Oversized files rotate on startup to the last 200 lines; all I/O is wrapped and logs-and-continues
+
 ## Config
 
 - Env: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`; optional root `hermes.config.json` deep-merges over defaults

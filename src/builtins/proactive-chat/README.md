@@ -199,6 +199,62 @@ otherwise unchanged:
 - Delegation records a send timestamp and saves the snapshot, so cooldown and
   hourly/daily caps apply exactly as they do for `self` deliveries.
 
+### Jev gate (KairosGate)
+
+`decision.gate.mode` selects the second-stage decision engine:
+
+| Mode | Behavior |
+| --- | --- |
+| `score` (default) | The deterministic score bands to GENERATE/HOLD/SKIP, exactly as documented above. |
+| `jev` | When a Jev provider is available and the score would not already skip, **one** batched judgment can override the banded outcome. |
+
+With `mode: "jev"` the plugin sends a single `judge()` request containing one
+`choice` gate question (`initiate`/`silent`/`defer`), plus a plain-facts state
+object (`idleMinutes`, emotion, `hourOfDay`, held-stub count, send counts/caps,
+and the trimmed last user message). The mapping:
+
+- `initiate` with `probabilities.initiate >= decision.gate.jevThreshold`
+  (default `0.6`) → GENERATE (the normal content/promotion path);
+- `defer` → HOLD (a contentless stub, no LLM call);
+- `silent`, or `initiate` below the threshold → SKIP.
+
+The gate verdict owns stub promotion: an `initiate` forces a held stub to
+promote even below the send threshold, while `defer`/`silent` keep a
+deterministically-promotable stub queued for a later tick. An answer that is
+malformed but parseable (an unknown `choice`, or an `initiate` without a finite
+`probabilities.initiate`) throws and takes the fail-open path below.
+
+Guardrail vetoes and legacy skips never spend a Jev call; at most one `judge()`
+runs per tick. Any Jev failure (transport error, malformed answer) emits
+`jev:error` and **fails open** to the legacy score banding, so a flaky judge
+never crashes or silences the heartbeat. Completed judgments append one JSONL
+line to `<storage.dataDir>/jev-audit.jsonl` (append-only; never part of the
+`proactive-chat.json` snapshot; oversized files rotate to their last 200 lines
+on startup and whenever an append crosses the threshold).
+
+> Note: up to 200 characters of your last user message are sent to the Jev
+> provider and persisted in `jev-audit.jsonl` for calibration — scrub that file
+> to erase user text.
+
+Enabling the gate without a provider (no `JEV_API_KEY`) logs a config warning and
+falls back to `score` mode; the mode itself is never mutated.
+
+The provider is kernel-owned: set `JEV_API_KEY` (or `CMD_API_KEY`) and the
+runtime exposes it as `ctx.jev`; the bridge/plugin may also inject a provider
+override for tests. Example:
+
+```jsonc
+{
+  "plugins": {
+    "proactiveChat": {
+      "decision": {
+        "gate": { "mode": "jev", "jevThreshold": 0.6 }
+      }
+    }
+  }
+}
+```
+
 ### Emotion
 
 Per session, evolving purely by elapsed wall-clock time:
@@ -313,7 +369,8 @@ to restore.
         "maxPerDay": 8,
         "cooldownMinutes": 30,
         "noSendAfterActivityMinutes": 5,
-        "quietHours": { "start": "23:30", "end": "07:00" }
+        "quietHours": { "start": "23:30", "end": "07:00" },
+        "gate": { "mode": "score", "jevThreshold": 0.6 }
       },
       "emotion": {
         "decayRatePerHour": 0.1,
@@ -354,6 +411,7 @@ are replaced by defaults and reported through an optional `onWarn` callback
 | `decision.ts` | Guardrails + scoring + banding (pure) |
 | `delegate.ts` | Delegate-mode directive template (pure) |
 | `delayed-queue.ts` | Per-session HOLD stub queue with re-score/expiry/eviction/restore |
+| `jev-audit.ts` | Append-only JSONL audit log for Jev judgments (rotating) |
 | `context.ts` | `ContextBundle` builder from `SessionManager` |
 | `thought-engine.ts` | Prompt construction, `SKIP` parsing, candidate creation |
 | `heartbeat.ts` | One session tick: vetoes → assessment → decision → hold/promote/deliver |

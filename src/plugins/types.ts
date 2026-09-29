@@ -2,6 +2,7 @@ import type { EventBus } from '../core/event-bus.js';
 import type { SessionManager } from '../core/session-manager.js';
 import type { JsonStore } from '../core/storage.js';
 import type { Message } from '../core/types.js';
+import type { JevProvider } from '../jev/types.js';
 import type { LLMProvider } from '../llm/types.js';
 import type { Scheduler } from '../scheduler/scheduler.js';
 
@@ -18,6 +19,11 @@ export interface PluginContext {
   scheduler: Scheduler;
   /** Configured LLM provider. */
   llm: LLMProvider;
+  /**
+   * Configured Jev judgment provider (KairosGate). Present only when a Jev API
+   * key is configured; plugins must treat it as optional.
+   */
+  jev?: JevProvider;
   /** JSON-backed store for plugin-owned persistence (see `storage.dataDir`). */
   storage: JsonStore;
   /**

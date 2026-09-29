@@ -5,10 +5,15 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { resolveProactiveChatConfig } from '../builtins/proactive-chat/config.js';
 import {
   DEFAULT_HERMES_BRIDGE,
+  DEFAULT_JEV,
+  DEFAULT_JEV_BASE_URL,
+  DEFAULT_JEV_MODEL,
+  DEFAULT_JEV_REQUEST_TIMEOUT_MS,
   DEFAULT_LLM_REQUEST_TIMEOUT_MS,
   DEFAULT_STORAGE_DATA_DIR,
   loadConfig,
   resolveHermesBridgeConfig,
+  resolveJevConfig,
   type ConfigWarning,
 } from './config.js';
 
@@ -106,6 +111,102 @@ describe('hermesBridge config', () => {
     const resolved = resolveHermesBridgeConfig({ port: 70000 }, { onWarn });
     expect(resolved.port).toBe(70000);
     expect(warnings.map((warning) => warning.field)).toEqual(['hermesBridge.port']);
+  });
+});
+
+describe('jev config', () => {
+  it('exposes empty-key Jev defaults', () => {
+    expect(DEFAULT_JEV).toEqual({
+      apiKey: '',
+      baseURL: DEFAULT_JEV_BASE_URL,
+      model: DEFAULT_JEV_MODEL,
+      requestTimeoutMs: DEFAULT_JEV_REQUEST_TIMEOUT_MS,
+    });
+  });
+
+  it('fills defaults for an empty object and warns for non-object input', () => {
+    expect(resolveJevConfig({})).toEqual(DEFAULT_JEV);
+
+    const { warnings, onWarn } = collector();
+    expect(resolveJevConfig('nope', { onWarn })).toEqual(DEFAULT_JEV);
+    expect(warnings.map((warning) => warning.field)).toEqual(['jev']);
+  });
+
+  it('sanitizes malformed fields and warns once per field', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveJevConfig(
+      { apiKey: 7, baseURL: 42, model: '', requestTimeoutMs: -1 },
+      { onWarn },
+    );
+    expect(resolved).toEqual(DEFAULT_JEV);
+    expect(warnings.map((warning) => warning.field)).toEqual([
+      'jev.apiKey',
+      'jev.baseURL',
+      'jev.model',
+      'jev.requestTimeoutMs',
+    ]);
+  });
+
+  it('accepts a fully valid Jev config with zero warnings', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveJevConfig(
+      {
+        apiKey: 'secret',
+        baseURL: 'https://example.test/jev',
+        model: 'custom/model',
+        requestTimeoutMs: 1500,
+      },
+      { onWarn },
+    );
+    expect(resolved).toEqual({
+      apiKey: 'secret',
+      baseURL: 'https://example.test/jev',
+      model: 'custom/model',
+      requestTimeoutMs: 1500,
+    });
+    expect(warnings).toEqual([]);
+  });
+
+  it('seeds the Jev key from JEV_API_KEY, falling back to CMD_API_KEY', () => {
+    expect(
+      loadConfig({ configPath: missingConfigPath(), env: { JEV_API_KEY: 'primary' } }).jev.apiKey,
+    ).toBe('primary');
+    expect(
+      loadConfig({ configPath: missingConfigPath(), env: { CMD_API_KEY: 'legacy' } }).jev.apiKey,
+    ).toBe('legacy');
+    expect(loadConfig({ configPath: missingConfigPath(), env: {} }).jev.apiKey).toBe('');
+  });
+
+  it('deep-merges a file jev section over the env defaults', () => {
+    const path = tempConfigPath(
+      JSON.stringify({ jev: { model: 'custom/jev', requestTimeoutMs: 1234 } }),
+    );
+    const config = loadConfig({ configPath: path, env: { JEV_API_KEY: 'from-env' } });
+    expect(config.jev).toEqual({
+      apiKey: 'from-env',
+      baseURL: DEFAULT_JEV_BASE_URL,
+      model: 'custom/jev',
+      requestTimeoutMs: 1234,
+    });
+  });
+
+  it('treats a non-object jev section as ignored and warns', () => {
+    const path = tempConfigPath(JSON.stringify({ jev: 5 }));
+    const { warnings, onWarn } = collector();
+    const config = loadConfig({ configPath: path, env: {}, onWarn });
+    expect(config.jev).toEqual(DEFAULT_JEV);
+    expect(warnings.map((warning) => warning.field)).toEqual(['jev']);
+  });
+
+  it('warns on a malformed file jev slice and falls back', () => {
+    const path = tempConfigPath(JSON.stringify({ jev: { baseURL: 42, requestTimeoutMs: 'soon' } }));
+    const { warnings, onWarn } = collector();
+    const config = loadConfig({ configPath: path, env: {}, onWarn });
+    expect(config.jev).toEqual(DEFAULT_JEV);
+    expect(warnings.map((warning) => warning.field)).toEqual([
+      'jev.baseURL',
+      'jev.requestTimeoutMs',
+    ]);
   });
 });
 

@@ -204,6 +204,7 @@ npm test         # vitest run（测试与源码同目录，*.test.ts）
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容 API 根地址 |
 | `LLM_API_KEY` | *（空）* | Bearer 令牌 |
 | `LLM_MODEL` | `gpt-4o-mini` | 模型名 |
+| `JEV_API_KEY`（或 `CMD_API_KEY`） | *（空）* | Jev 判定 API 密钥（启用 KairosGate） |
 
 `storage.dataDir`（默认 `.hermes-data`）是插件持久化 JSON 状态的目录；首次写入时懒创建，已被 git 忽略。
 
@@ -223,6 +224,10 @@ npm test         # vitest run（测试与源码同目录，*.test.ts）
 
 会话/消息保留在内核内存中（持久化属于部署层面的事）。但 proactive-chat 插件会把自身的会话状态（情绪、HOLD stub、发送时间戳）快照到 `storage.dataDir`，重启后自动恢复。完整的插件行为、持久化语义与配置参考见
 [`src/builtins/proactive-chat/README.md`](src/builtins/proactive-chat/README.md)。
+
+设置 `JEV_API_KEY`（或 `CMD_API_KEY`）并将 `plugins.proactiveChat.decision.gate.mode` 设为 `"jev"` 即可启用 Jev 门控；详见插件 README。
+
+> 注意：你最后一条用户消息中最多 200 个字符会发送给 Jev 提供方，并保存在 `jev-audit.jsonl` 中用于校准 —— 如需抹除用户文本，请清理该文件。
 
 ## 发送时机是怎么算出来的
 

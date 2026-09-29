@@ -1,7 +1,9 @@
 import type { Unsubscribe } from '../../core/event-bus.js';
 import type { JsonStore, JsonStoreReadResult } from '../../core/storage.js';
 import type { Message } from '../../core/types.js';
+import type { JevProvider } from '../../jev/types.js';
 import type { Plugin, PluginContext } from '../../plugins/types.js';
+import { defaultConfigWarn, type ConfigWarning } from '../../config/fields.js';
 import {
   resolveProactiveChatConfig,
   type ConfigWarnHandler,
@@ -20,6 +22,7 @@ import {
   isEmotionState,
 } from './emotion.js';
 import { Heartbeat } from './heartbeat.js';
+import { JevAuditLog, type JevAuditSink } from './jev-audit.js';
 import { SendLog } from './sends.js';
 import {
   PROACTIVE_CHAT_SNAPSHOT_VERSION,
@@ -74,6 +77,18 @@ export interface ProactiveChatPluginOptions {
    * deployments.
    */
   deliveryHandler?: ProactiveDeliveryHandler;
+  /**
+   * Optional Jev judgment provider override. When present it takes precedence
+   * over the kernel-provided `ctx.jev` (the bridge/tests inject one); when
+   * absent the plugin falls back to `ctx.jev`.
+   */
+  jev?: JevProvider;
+  /**
+   * Optional audit sink override (tests). When the gate mode is `jev` and this
+   * is absent, the plugin builds a real {@link JevAuditLog} under the storage
+   * data dir.
+   */
+  jevAudit?: JevAuditSink;
 }
 
 /**
@@ -104,11 +119,15 @@ export class ProactiveChatPlugin implements Plugin {
   readonly #nowFn: () => number;
   readonly #onWarn: ConfigWarnHandler | undefined;
   readonly #deliveryHandler: ProactiveDeliveryHandler | undefined;
+  readonly #jevOption: JevProvider | undefined;
+  readonly #jevAuditOption: JevAuditSink | undefined;
 
   constructor(options: ProactiveChatPluginOptions = {}) {
     this.#nowFn = options.now ?? (() => Date.now());
     this.#onWarn = options.onWarn;
     this.#deliveryHandler = options.deliveryHandler;
+    this.#jevOption = options.jev;
+    this.#jevAuditOption = options.jevAudit;
   }
 
   /** PluginContext captured at init; `undefined` before init / after teardown. */
@@ -157,10 +176,8 @@ export class ProactiveChatPlugin implements Plugin {
     this.#sends.clear();
     this.#unsubscribeMessage?.();
     this.#unsubscribeMessage = undefined;
-    const config = resolveProactiveChatConfig(
-      ctx.config['proactiveChat'],
-      this.#onWarn ? { onWarn: this.#onWarn } : {},
-    );
+    const onWarn = this.#onWarn ?? defaultConfigWarn;
+    const config = resolveProactiveChatConfig(ctx.config['proactiveChat'], { onWarn });
     this.#config = config;
     this.#emotionStore = new EmotionStore({
       now: this.#nowFn,
@@ -172,6 +189,24 @@ export class ProactiveChatPlugin implements Plugin {
       maxAgeHours: config.delayedQueue.maxAgeHours,
       now: this.#nowFn,
     });
+
+    // The gate mode is user config; the provider is kernel/injected. When the
+    // gate is enabled without a provider the heartbeat silently falls back to
+    // the legacy score banding, so make that loud (once, at init) but never
+    // mutate the configured mode. No audit sink is built either: the gate can
+    // never run, so the log would only ever be empty.
+    const jev = this.#jevOption ?? ctx.jev;
+    const gateMode = config.decision.gate.mode;
+    if (gateMode === 'jev' && jev === undefined) {
+      const warning: ConfigWarning = {
+        field: 'decision.gate.mode',
+        value: gateMode,
+        reason:
+          'jev gate enabled but no provider configured — missing JEV_API_KEY? falling back to score mode',
+      };
+      onWarn(warning);
+    }
+    const auditEnabled = gateMode === 'jev' && jev !== undefined;
 
     // The per-session pipeline lives in its own deep module; the plugin supplies
     // the adapters (clock, stores, outbound send, event bus, persistence, stop
@@ -197,6 +232,10 @@ export class ProactiveChatPlugin implements Plugin {
         ctx.eventBus.emit(topic, payload);
       },
       deliveryHandler: this.#deliveryHandler,
+      jev,
+      audit: auditEnabled
+        ? (this.#jevAuditOption ?? new JevAuditLog({ dataDir: ctx.storage.dataDir }))
+        : undefined,
       persist: () => this.#save(),
       isStopped: () => this.#stopped,
     });

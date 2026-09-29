@@ -103,6 +103,24 @@ export interface ProactiveDecisionConfig {
   quietHours: ProactiveQuietHours;
   /** Ordered time-of-day windows; unmatched times score `0`. */
   timeWindows: ProactiveTimeWindow[];
+  /** Second-stage gate policy (deterministic score band vs. Jev judgment). */
+  gate: ProactiveGateConfig;
+}
+
+/**
+ * Which engine owns the "should we speak?" decision.
+ *
+ * - `score` (default): the deterministic score band decides, exactly as before.
+ * - `jev`: when the score would not already skip, a single batched Jev
+ *   judgment re-vets the decision (fail-open to the score banding).
+ */
+export type ProactiveGateMode = 'score' | 'jev';
+
+/** Gate configuration (see {@link ProactiveGateMode}). */
+export interface ProactiveGateConfig {
+  mode: ProactiveGateMode;
+  /** Minimum `initiate` probability for a Jev `initiate` answer to send. */
+  jevThreshold: number;
 }
 
 /** Emotion dynamics configuration. */
@@ -233,6 +251,17 @@ export interface ProactiveDelegateFailedEvent {
 
 /** Payload for the `proactive:delivery-failed` event (`self` delivery rejected). */
 export interface ProactiveDeliveryFailedEvent {
+  sessionId: string;
+  reason: string;
+}
+
+/**
+ * Payload for the `jev:error` event.
+ *
+ * Emitted when the Jev gate fails (transport error, malformed answer, ...).
+ * The tick falls back to the legacy score banding (fail-open) and survives.
+ */
+export interface ProactiveJevErrorEvent {
   sessionId: string;
   reason: string;
 }

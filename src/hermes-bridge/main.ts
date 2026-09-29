@@ -37,6 +37,7 @@ import type {
 } from '../builtins/proactive-chat/types.js';
 import type { LLMProvider } from '../llm/types.js';
 import { OpenAICompatibleProvider } from '../llm/openai-compatible.js';
+import type { JevProvider } from '../jev/types.js';
 import {
   listenWithStalePidRecovery,
   nodePidFileFs,
@@ -717,6 +718,8 @@ export interface BridgeBootOptions {
   pidFs?: PidFileFs;
   /** LLM provider override (tests). Defaults to `OpenAICompatibleProvider` from config. */
   llm?: LLMProvider;
+  /** Jev provider override (tests). Takes precedence over `ctx.jev`. */
+  jev?: JevProvider;
   /** Signals that trigger graceful shutdown. Defaults to {@link BRIDGE_SHUTDOWN_SIGNALS}. */
   signals?: readonly string[];
   /** Process adapter. Defaults to the real `process`. */
@@ -790,6 +793,7 @@ export async function bootBridge(options: BridgeBootOptions = {}): Promise<Bridg
       fetchImpl: options.fetchImpl ?? defaultBridgeFetch,
       logger,
     }),
+    ...(options.jev === undefined ? {} : { jev: options.jev }),
   });
   runtime.register(plugin);
 

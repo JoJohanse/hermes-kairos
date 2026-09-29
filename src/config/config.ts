@@ -29,6 +29,38 @@ export interface LLMConfig {
 /** Default per-request LLM timeout in milliseconds. */
 export const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 30_000;
 
+/** Jev judgment settings (KairosGate). The kernel owns the credentials/endpoint; the plugin owns gate behavior. */
+export interface JevConfig {
+  /** Bearer API key. When empty the runtime does not construct a Jev provider. */
+  apiKey: string;
+  /** Endpoint URL. */
+  baseURL: string;
+  /** Model id. */
+  model: string;
+  /** Per-request timeout in milliseconds. Defaults to `5_000`. */
+  requestTimeoutMs: number;
+}
+
+/** Default Jev endpoint (commandcode.ai). */
+export const DEFAULT_JEV_BASE_URL = 'https://api.commandcode.ai/provider/v1/systemone';
+
+/** Default Jev model id. */
+export const DEFAULT_JEV_MODEL = 'typesafe/jev';
+
+/** Default per-request Jev timeout in milliseconds (measured latency ~1.7–3.2s). */
+export const DEFAULT_JEV_REQUEST_TIMEOUT_MS = 5_000;
+
+/**
+ * Default Jev slice, with an empty key. {@link loadConfig} seeds the key from
+ * the environment (`JEV_API_KEY` / `CMD_API_KEY`) before merging the file.
+ */
+export const DEFAULT_JEV: JevConfig = {
+  apiKey: '',
+  baseURL: DEFAULT_JEV_BASE_URL,
+  model: DEFAULT_JEV_MODEL,
+  requestTimeoutMs: DEFAULT_JEV_REQUEST_TIMEOUT_MS,
+};
+
 /** Default directory for kernel/plugin JSON state. */
 export const DEFAULT_STORAGE_DATA_DIR = '.hermes-data';
 
@@ -70,9 +102,17 @@ export interface ResolveHermesBridgeConfigOptions {
   onWarn?: ConfigWarnHandler;
 }
 
+/** Options for {@link resolveJevConfig}. */
+export interface ResolveJevConfigOptions {
+  /** Warning sink for silently-rejected fields. Defaults to `console.warn`. */
+  onWarn?: ConfigWarnHandler;
+}
+
 /** Fully resolved KAIROS configuration. */
 export interface HermesConfig {
   llm: LLMConfig;
+  /** Jev judgment credentials/endpoint (KairosGate). */
+  jev: JevConfig;
   /** Kernel storage location for plugin JSON state. */
   storage: { dataDir: string };
   /** HTTP sidecar bridge entry configuration. */
@@ -96,18 +136,23 @@ export interface LoadConfigOptions {
   onWarn?: ConfigWarnHandler;
 }
 
-function timeoutFromValue(value: unknown, warn: ConfigWarnHandler): number {
-  if (value === undefined) return DEFAULT_LLM_REQUEST_TIMEOUT_MS;
+function timeoutFromValue(
+  value: unknown,
+  warn: ConfigWarnHandler,
+  field = 'llm.requestTimeoutMs',
+  fallback = DEFAULT_LLM_REQUEST_TIMEOUT_MS,
+): number {
+  if (value === undefined) return fallback;
   // The env var is a string; the config file holds a JSON number. One reader
   // owns the field so env and file cannot drift apart.
   const parsed = typeof value === 'string' ? Number(value) : value;
   if (isFiniteNumber(parsed) && parsed > 0) return parsed;
   warn({
-    field: 'llm.requestTimeoutMs',
+    field,
     value,
     reason: 'must be a positive number; using default',
   });
-  return DEFAULT_LLM_REQUEST_TIMEOUT_MS;
+  return fallback;
 }
 
 /** Parse a bridge delivery mode (`turn` | `verbatim`). */
@@ -182,11 +227,41 @@ export function resolveHermesBridgeConfig(
 }
 
 /**
+ * Resolve a raw `jev` config slice, defaulting and warning on every malformed
+ * field (the same instrumentation contract as the other kernel slices).
+ */
+export function resolveJevConfig(
+  raw: unknown,
+  options: ResolveJevConfigOptions = {},
+): JevConfig {
+  const warn = options.onWarn ?? defaultConfigWarn;
+  const defaults = DEFAULT_JEV;
+
+  if (raw !== undefined && !isPlainObject(raw)) {
+    warn({ field: 'jev', value: raw, reason: 'expected an object; using defaults' });
+  }
+  const root = asObject(raw);
+
+  return {
+    apiKey: stringAllowEmptyFrom(root, 'apiKey', defaults.apiKey, warn, 'jev.apiKey'),
+    baseURL: stringField(root, 'baseURL', defaults.baseURL, warn, 'jev.baseURL'),
+    model: stringField(root, 'model', defaults.model, warn, 'jev.model'),
+    requestTimeoutMs: timeoutFromValue(
+      root['requestTimeoutMs'],
+      warn,
+      'jev.requestTimeoutMs',
+      DEFAULT_JEV_REQUEST_TIMEOUT_MS,
+    ),
+  };
+}
+
+/**
  * Resolve the runtime configuration.
  *
  * Defaults come from environment variables (`LLM_BASE_URL`, `LLM_API_KEY`,
- * `LLM_MODEL`), optionally overridden by `hermes.config.json` at the repo root.
- * The file is optional; a malformed file throws with its path.
+ * `LLM_MODEL`, `JEV_API_KEY`/`CMD_API_KEY`), optionally overridden by
+ * `hermes.config.json` at the repo root. The file is optional; a malformed file
+ * throws with its path.
  *
  * Plugin slices are passed through raw: the kernel never injects plugin
  * defaults, so each plugin resolves its own slice at init.
@@ -202,6 +277,12 @@ export function loadConfig(options: LoadConfigOptions = {}): HermesConfig {
       apiKey: env.LLM_API_KEY ?? '',
       model: env.LLM_MODEL ?? 'gpt-4o-mini',
       requestTimeoutMs: timeoutFromValue(env.LLM_REQUEST_TIMEOUT_MS, warn),
+    },
+    jev: {
+      apiKey: env.JEV_API_KEY ?? env.CMD_API_KEY ?? '',
+      baseURL: DEFAULT_JEV_BASE_URL,
+      model: DEFAULT_JEV_MODEL,
+      requestTimeoutMs: DEFAULT_JEV_REQUEST_TIMEOUT_MS,
     },
     storage: { dataDir: DEFAULT_STORAGE_DATA_DIR },
     hermesBridge: { ...DEFAULT_HERMES_BRIDGE },
@@ -226,7 +307,7 @@ export function loadConfig(options: LoadConfigOptions = {}): HermesConfig {
   // Sections the loader expects to be objects: a wrong-typed section is ignored
   // wholesale (deep-merge would otherwise treat it as a scalar override), so
   // surface it rather than silently dropping it.
-  for (const section of ['plugins', 'llm', 'storage', 'hermesBridge'] as const) {
+  for (const section of ['plugins', 'llm', 'storage', 'hermesBridge', 'jev'] as const) {
     const value = parsed[section];
     if (value !== undefined && !isPlainObject(value)) {
       warn({ field: section, value, reason: 'not an object; section ignored' });
@@ -254,6 +335,7 @@ export function loadConfig(options: LoadConfigOptions = {}): HermesConfig {
   const mergedBridge: Record<string, unknown> = isPlainObject(merged.hermesBridge)
     ? merged.hermesBridge
     : {};
+  const mergedJev: Record<string, unknown> = isPlainObject(merged.jev) ? merged.jev : {};
   const rawDataDir = mergedStorage['dataDir'];
   let dataDir = DEFAULT_STORAGE_DATA_DIR;
   if (rawDataDir !== undefined) {
@@ -277,6 +359,7 @@ export function loadConfig(options: LoadConfigOptions = {}): HermesConfig {
       model: stringField(mergedLlm, 'model', defaults.llm.model, warn, 'llm.model'),
       requestTimeoutMs,
     },
+    jev: resolveJevConfig(mergedJev, { onWarn: warn }),
     storage: { dataDir },
     hermesBridge: resolveHermesBridgeConfig(mergedBridge, { onWarn: warn }),
     plugins: {

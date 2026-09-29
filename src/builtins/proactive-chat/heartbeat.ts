@@ -15,6 +15,7 @@
  */
 
 import type { Message, Session } from '../../core/types.js';
+import type { JevAnswer, JevProvider, JevQuestion, JudgmentResult } from '../../jev/types.js';
 import type { LLMProvider } from '../../llm/types.js';
 import type { ContextBundle } from './context.js';
 import {
@@ -28,9 +29,11 @@ import {
 import { buildDelegateDirective } from './delegate.js';
 import type { RescoreResult } from './delayed-queue.js';
 import { mergeEmotionAssessment, parseEmotionAssessment } from './emotion.js';
+import type { JevAuditEntry, JevAuditSink } from './jev-audit.js';
 import { EMOTION_ASSESSMENT_INSTRUCTION } from './prompts.js';
 import { generateThought, serializeContext, type ThoughtEngineResult } from './thought-engine.js';
 import type {
+  DecisionOutcome,
   EmotionState,
   HeldStub,
   ProactiveChatResolvedConfig,
@@ -40,6 +43,7 @@ import type {
   ProactiveDeliveryHandler,
   ProactiveDeliveryPayload,
   ProactiveHeldEvent,
+  ProactiveJevErrorEvent,
   ProactiveSkippedEvent,
   ProactiveThoughtEvent,
   ThoughtCandidate,
@@ -53,6 +57,7 @@ export interface HeartbeatEvents {
   'proactive:delegate-failed': ProactiveDelegateFailedEvent;
   'proactive:thought': ProactiveThoughtEvent;
   'proactive:delivery-failed': ProactiveDeliveryFailedEvent;
+  'jev:error': ProactiveJevErrorEvent;
 }
 
 /** Everything one heartbeat pipeline needs; all I/O is injected. */
@@ -82,6 +87,10 @@ export interface HeartbeatDeps {
   };
   /** LLM used for the optional emotion assessment and thought generation. */
   llm: LLMProvider;
+  /** Optional Jev judgment provider (KairosGate); absence disables the Jev gate. */
+  jev?: JevProvider;
+  /** Optional append-only audit sink; present only when the gate mode is `jev`. */
+  audit?: JevAuditSink;
   /** Context bundle builder (history tail bound by the plugin). */
   bundle: (sessionId: string, emotion: EmotionState, now: number) => ContextBundle | undefined;
   /** Sanctioned outbound path (`ctx.send`). */
@@ -163,9 +172,29 @@ export class Heartbeat {
 
     const decision = decide({ emotion, ...guardrails });
 
-    // 3. Promote held stubs whose fresh score reached the send threshold. This
-    //    is the only place HOLD-band work spends an LLM call.
-    const rescored = queue.rescore(session.id, decision.score, config.decision.sendThreshold);
+    // 2b. Optional Jev gate (KairosGate): one batched judgment that can override
+    //     a non-skip banded outcome. Fail-open: any failure leaves `decision`
+    //     untouched. A legacy skip (< holdThreshold) never spends a Jev call.
+    //     The mode/provider check stays synchronous so the default `score` mode
+    //     adds no await to the pipeline.
+    let gateOverride: DecisionOutcome | undefined;
+    if (config.decision.gate.mode === 'jev' && this.#deps.jev !== undefined) {
+      gateOverride = await this.#applyJevGate(session, emotion, decision, now, guardrails);
+    }
+
+    // 3. Promote held stubs whose fresh score reached the promotion threshold.
+    //    This is the only place HOLD-band work spends an LLM call. When the gate
+    //    weighed in, its verdict owns promotion regardless of the deterministic
+    //    score: `generate` forces a held stub to promote even below the send
+    //    threshold, while `hold`/`skip` keep a deterministically-promotable stub
+    //    queued for a later tick instead of delivering it.
+    const promotionThreshold =
+      gateOverride === undefined
+        ? config.decision.sendThreshold
+        : gateOverride === 'generate'
+          ? 0
+          : Number.POSITIVE_INFINITY;
+    const rescored = queue.rescore(session.id, decision.score, promotionThreshold);
     if (rescored.promoted.length > 0) {
       // Never deliver more than one proactive message per tick: extras go back.
       const reenqueueExtras = (): void => {
@@ -231,6 +260,81 @@ export class Heartbeat {
       return;
     }
     await this.#deliver(result.candidate);
+  }
+
+  /**
+   * Second-stage Jev judgment. Runs only when the gate mode is `jev`, a provider
+   * is present, and the legacy score would not already skip. Exactly one
+   * `judge()` call is made per tick; on any failure the legacy banded outcome is
+   * kept (fail-open), `jev:error` is emitted, and `undefined` is returned so the
+   * caller leaves promotion to the deterministic score. The decision object is
+   * mutated in place so the existing generate/hold/skip branches are reused
+   * unchanged, and the mapped outcome is returned so promotion can honor the
+   * gate's verdict instead of the score.
+   */
+  async #applyJevGate(
+    session: Session,
+    emotion: EmotionState,
+    decision: DecisionResult,
+    now: number,
+    guardrails: GuardrailInput,
+  ): Promise<DecisionOutcome | undefined> {
+    const { config, jev } = this.#deps;
+    const gate = config.decision.gate;
+    if (gate.mode !== 'jev' || jev === undefined) return undefined;
+    // A legacy skip is decisive: never spend a Jev call on it.
+    if (decision.score < config.decision.holdThreshold) return undefined;
+
+    const legacyOutcome = decision.outcome;
+    const state = this.#jevState(session, emotion, now, guardrails);
+    const questions = buildGateQuestions();
+
+    let result: JudgmentResult;
+    let mapped: GateMapping;
+    try {
+      result = await jev.judge({ state, questions });
+      mapped = mapGateAnswers(result.answers, gate.jevThreshold);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.#deps.emit('jev:error', { sessionId: session.id, reason });
+      return undefined;
+    }
+
+    decision.outcome = mapped.outcome;
+    this.#deps.audit?.append(
+      buildAuditEntry(session.id, now, state, questions, result, mapped, decision, legacyOutcome),
+    );
+    return mapped.outcome;
+  }
+
+  /** Plain facts sent to Jev; all arithmetic is resolved here, in code. */
+  #jevState(
+    session: Session,
+    emotion: EmotionState,
+    now: number,
+    guardrails: GuardrailInput,
+  ): Record<string, unknown> {
+    let lastUserContent = '';
+    for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+      const message = session.messages[i];
+      if (message?.role === 'user') {
+        lastUserContent = message.content;
+        break;
+      }
+    }
+    return {
+      idleMinutes: Math.max(0, Math.round((now - session.lastActivityAt) / 60_000)),
+      lastValence: emotion.valence,
+      lastArousal: emotion.arousal,
+      socialNeed: emotion.socialNeed,
+      hourOfDay: new Date(now).getHours(),
+      heldStubCount: this.#deps.queue.size(session.id),
+      sendsLastHour: guardrails.sentThisHour,
+      sendsToday: guardrails.sentToday,
+      maxPerHour: this.#deps.config.decision.maxPerHour,
+      maxPerDay: this.#deps.config.decision.maxPerDay,
+      recentUserMessage: lastUserContent.trim().slice(0, 200),
+    };
   }
 
   /**
@@ -374,4 +478,97 @@ export class Heartbeat {
   #emitSkipped(sessionId: string, reason: string): void {
     this.#deps.emit('proactive:skipped', { sessionId, reason });
   }
+}
+
+/** Outcome the Jev `gate` answer mapped to, plus the rule that fired. */
+interface GateMapping {
+  outcome: DecisionOutcome;
+  rule: string;
+}
+
+const GATE_INITIATE_CRITERION =
+  'Reaching out now would be welcome and well-timed: the user has been idle a while, the relationship need is unmet, and contact would not be intrusive.';
+const GATE_SILENT_CRITERION =
+  'Reaching out now would be intrusive or unwelcome: the user is likely present or busy, or was contacted too recently.';
+const GATE_DEFER_CRITERION =
+  'Reaching out could be welcome soon, but not right now; waiting for a better moment is preferable.';
+
+/** The single batched question: the choice gate. */
+function buildGateQuestions(): Record<string, JevQuestion> {
+  return {
+    gate: {
+      type: 'choice',
+      instructions:
+        'Given the conversation state fields, decide whether the assistant should proactively initiate a message to the user right now. Choose exactly one option.',
+      criteria: {
+        initiate: GATE_INITIATE_CRITERION,
+        silent: GATE_SILENT_CRITERION,
+        defer: GATE_DEFER_CRITERION,
+      },
+    },
+  };
+}
+
+/**
+ * Map the Jev answers to a decision outcome.
+ *
+ * - `initiate` with `probabilities.initiate >= threshold` → `generate`
+ * - `defer` → `hold` (contentless stub, no LLM call)
+ * - `silent`, or `initiate` below the threshold → `skip`
+ *
+ * Throws when the `gate` answer is missing, the wrong discriminant, carries an
+ * unknown `choice`, or an `initiate` choice lacks a finite
+ * `probabilities.initiate` — so the caller's fail-open path applies and a
+ * malformed-but-parseable answer can never silently masquerade as a skip.
+ */
+function mapGateAnswers(
+  answers: Record<string, JevAnswer>,
+  threshold: number,
+): GateMapping {
+  const gate = answers['gate'];
+  if (gate === undefined) throw new Error('jev gate answer "gate" is missing');
+  if (gate.type !== 'choice') {
+    throw new Error(`jev gate answer "gate" has unexpected type "${gate.type}"`);
+  }
+  if (gate.choice === 'initiate') {
+    const probability = gate.probabilities['initiate'];
+    if (typeof probability !== 'number' || !Number.isFinite(probability)) {
+      throw new Error('jev gate answer "gate" is missing a finite "probabilities.initiate"');
+    }
+    return probability >= threshold
+      ? { outcome: 'generate', rule: 'initiate_above_threshold' }
+      : { outcome: 'skip', rule: 'initiate_below_threshold' };
+  }
+  if (gate.choice === 'defer') return { outcome: 'hold', rule: 'defer' };
+  if (gate.choice === 'silent') return { outcome: 'skip', rule: 'silent' };
+  throw new Error(`jev gate answer "gate" has an unknown choice ${JSON.stringify(gate.choice)}`);
+}
+
+/** Assemble one audit record for a completed judgment. */
+function buildAuditEntry(
+  sessionId: string,
+  ts: number,
+  state: Record<string, unknown>,
+  questions: Record<string, JevQuestion>,
+  result: JudgmentResult,
+  mapped: GateMapping,
+  decision: DecisionResult,
+  legacyOutcome: DecisionOutcome,
+): JevAuditEntry {
+  return {
+    ts,
+    sessionId,
+    state,
+    questions: Object.keys(questions),
+    answers: result.answers,
+    mappedOutcome: mapped.outcome,
+    legacyOutcome,
+    score: decision.score,
+    breakdown: {
+      intensity: decision.breakdown.intensity,
+      timeFitness: decision.breakdown.timeFitness,
+      silenceFactor: decision.breakdown.silenceFactor,
+      frequencyLimit: decision.breakdown.frequencyLimit,
+    },
+  };
 }

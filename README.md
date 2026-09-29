@@ -204,6 +204,7 @@ Environment variables:
 | `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API root |
 | `LLM_API_KEY` | *(empty)* | Bearer token |
 | `LLM_MODEL` | `gpt-4o-mini` | Model id |
+| `JEV_API_KEY` (or `CMD_API_KEY`) | *(empty)* | Jev judgment API key (enables the KairosGate) |
 
 `storage.dataDir` (default `.hermes-data`) is where plugins persist JSON state;
 it is created lazily on first write and is git-ignored.
@@ -230,6 +231,10 @@ survives restarts. See
 [`src/builtins/proactive-chat/README.md`](src/builtins/proactive-chat/README.md)
 for the full plugin behavior, persistence semantics and configuration
 reference.
+
+Set `JEV_API_KEY` (or `CMD_API_KEY`) and `plugins.proactiveChat.decision.gate.mode: "jev"` to enable the Jev gate; see the plugin README for details.
+
+> Note: up to 200 characters of your last user message are sent to the Jev provider and persisted in `jev-audit.jsonl` for calibration — scrub that file to erase user text.
 
 ## How send timing is computed
 
