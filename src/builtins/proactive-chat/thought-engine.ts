@@ -6,7 +6,7 @@
  * (case-insensitive) or an empty response vetoes the outreach.
  */
 
-import type { CompletionRequest, LLMProvider } from '../../llm/types.js';
+import type { CompletionRequest, CompletionUsage, LLMProvider } from '../../llm/types.js';
 import type { ContextBundle } from './context.js';
 import { RECENT_PROACTIVE_HEADER, SKIP_SENTINEL, THOUGHT_INSTRUCTION, TRANSCRIPT_HEADER } from './prompts.js';
 import type { DecisionBreakdown, ProactivePersonaConfig, ThoughtCandidate } from './types.js';
@@ -26,8 +26,14 @@ export interface ThoughtEngineInput {
 
 /** Outcome of {@link generateThought}. */
 export type ThoughtEngineResult =
-  | { kind: 'thought'; candidate: ThoughtCandidate; request: CompletionRequest }
-  | { kind: 'skipped'; reason: ThoughtVetoReason; detail?: string; request: CompletionRequest };
+  | { kind: 'thought'; candidate: ThoughtCandidate; request: CompletionRequest; usage?: CompletionUsage }
+  | {
+      kind: 'skipped';
+      reason: ThoughtVetoReason;
+      detail?: string;
+      request: CompletionRequest;
+      usage?: CompletionUsage;
+    };
 
 /** Serialize a context bundle into a stable, human-readable block. */
 export function serializeContext(bundle: ContextBundle): string {
@@ -79,9 +85,11 @@ export async function generateThought(
   const request = buildThoughtRequest(input);
 
   let content: string;
+  let usage: CompletionUsage | undefined;
   try {
     const result = await llm.complete(request);
     content = result.content;
+    usage = result.usage;
   } catch (error) {
     return {
       kind: 'skipped',
@@ -92,14 +100,21 @@ export async function generateThought(
   }
 
   const trimmed = content.trim();
-  if (trimmed === '') return { kind: 'skipped', reason: 'empty_response', request };
+  if (trimmed === '') {
+    return usage === undefined
+      ? { kind: 'skipped', reason: 'empty_response', request }
+      : { kind: 'skipped', reason: 'empty_response', request, usage };
+  }
   if (trimmed.toUpperCase() === SKIP_SENTINEL) {
-    return { kind: 'skipped', reason: 'skip_sentinel', request };
+    return usage === undefined
+      ? { kind: 'skipped', reason: 'skip_sentinel', request }
+      : { kind: 'skipped', reason: 'skip_sentinel', request, usage };
   }
 
   return {
     kind: 'thought',
     request,
+    ...(usage === undefined ? {} : { usage }),
     candidate: {
       sessionId: input.sessionId,
       content: trimmed,

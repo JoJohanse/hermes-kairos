@@ -37,3 +37,19 @@ export const EMOTION_ASSESSMENT_INSTRUCTION = [
   'Assess the emotional state of the relationship implied by the context.',
   'Reply with JSON only: {"valence":0..1,"arousal":0..1,"socialNeed":0..1}.',
 ].join('\n');
+
+/** System prompt for the `llm` gate mode (calibrated attention gate). */
+export const GATE_SYSTEM_PROMPT = [
+  'You are a calibrated attention gate for a proactive assistant.',
+  'Given a plain-facts state describing one user session, decide whether the',
+  'assistant should proactively initiate a message to the user right now.',
+  '',
+  'Choose exactly one:',
+  '- "initiate": reaching out now would be welcome and well-timed.',
+  '- "defer": reaching out could be welcome soon, but not right now.',
+  '- "silent": reaching out now would be intrusive or unwelcome.',
+].join('\n');
+
+/** The strict output contract appended after the serialized state. */
+export const GATE_RESPONSE_INSTRUCTION =
+  'Respond with ONLY {"choice":"initiate|silent|defer","pInitiate":<0..1>} where pInitiate is your probability that reaching out now is welcome.';

@@ -85,6 +85,7 @@ export const DEFAULT_PROACTIVE_CHAT: ProactiveChatConfig = {
   persona: { systemPrompt: DEFAULT_PERSONA_SYSTEM_PROMPT },
   persistence: { enabled: true, saveIntervalTicks: DEFAULT_PERSISTENCE_SAVE_INTERVAL_TICKS },
   delivery: { mode: 'self' },
+  outcomes: { engagementWindowHours: 24 },
   // Deprecated placeholders retained so direct construction stays back-compatible.
   // The kernel only ever hands resolveProactiveChatConfig the raw user slice, so
   // these can never masquerade as user-provided values at resolve time.
@@ -199,7 +200,7 @@ function proactiveDeliveryModeFrom(
   return fallback;
 }
 
-/** Parse a gate mode (`score` | `jev`). */
+/** Parse a gate mode (`score` | `jev` | `llm`). */
 function proactiveGateModeFrom(
   source: Record<string, unknown>,
   key: string,
@@ -209,8 +210,8 @@ function proactiveGateModeFrom(
 ): ProactiveGateMode {
   const value = source[key];
   if (value === undefined) return fallback;
-  if (value === 'score' || value === 'jev') return value;
-  warn({ field, value, reason: "expected 'score' or 'jev'; using default" });
+  if (value === 'score' || value === 'jev' || value === 'llm') return value;
+  warn({ field, value, reason: "expected 'score', 'jev' or 'llm'; using default" });
   return fallback;
 }
 
@@ -260,6 +261,7 @@ export function resolveProactiveChatConfig(
   const delivery = asObject(root['delivery']);
   const quietHours = asObject(decision['quietHours']);
   const gate = asObject(decision['gate']);
+  const outcomes = asObject(root['outcomes']);
 
   const intervalMs = fieldWithDeprecatedFallback(
     {
@@ -365,6 +367,25 @@ export function resolveProactiveChatConfig(
   const jevThreshold = jevThresholdInRange
     ? jevThresholdValue
     : defaults.decision.gate.jevThreshold;
+
+  const engagementWindowHoursValue = numberField(
+    outcomes,
+    'engagementWindowHours',
+    defaults.outcomes.engagementWindowHours,
+    warn,
+    'outcomes.engagementWindowHours',
+  );
+  const engagementWindowHoursInRange = engagementWindowHoursValue > 0;
+  warnIf(
+    warn,
+    'outcomes.engagementWindowHours',
+    engagementWindowHoursValue,
+    !engagementWindowHoursInRange,
+    'must be greater than zero; using default',
+  );
+  const engagementWindowHours = engagementWindowHoursInRange
+    ? engagementWindowHoursValue
+    : defaults.outcomes.engagementWindowHours;
 
   // Semantic checks: values may still be honored, but warn loudly.
   warnIf(
@@ -545,5 +566,6 @@ export function resolveProactiveChatConfig(
     delivery: {
       mode: proactiveDeliveryModeFrom(delivery, 'mode', defaults.delivery.mode, warn, 'delivery.mode'),
     },
+    outcomes: { engagementWindowHours },
   };
 }

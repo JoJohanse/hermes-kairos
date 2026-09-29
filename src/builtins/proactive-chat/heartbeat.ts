@@ -15,8 +15,14 @@
  */
 
 import type { Message, Session } from '../../core/types.js';
-import type { JevAnswer, JevProvider, JevQuestion, JudgmentResult } from '../../jev/types.js';
-import type { LLMProvider } from '../../llm/types.js';
+import type {
+  JevAnswer,
+  JevProvider,
+  JevQuestion,
+  JudgmentResult,
+  JudgmentUsage,
+} from '../../jev/types.js';
+import type { CompletionUsage, LLMProvider } from '../../llm/types.js';
 import type { ContextBundle } from './context.js';
 import {
   decide,
@@ -29,8 +35,13 @@ import {
 import { buildDelegateDirective } from './delegate.js';
 import type { RescoreResult } from './delayed-queue.js';
 import { mergeEmotionAssessment, parseEmotionAssessment } from './emotion.js';
-import type { JevAuditEntry, JevAuditSink } from './jev-audit.js';
-import { EMOTION_ASSESSMENT_INSTRUCTION } from './prompts.js';
+import type { GateProvider, JevAuditEntry, JevAuditSink, JevAuditTickUsage } from './jev-audit.js';
+import type { DeliveredOutcomeEvent, OutcomeGateMode } from './outcomes.js';
+import {
+  EMOTION_ASSESSMENT_INSTRUCTION,
+  GATE_RESPONSE_INSTRUCTION,
+  GATE_SYSTEM_PROMPT,
+} from './prompts.js';
 import { generateThought, serializeContext, type ThoughtEngineResult } from './thought-engine.js';
 import type {
   DecisionOutcome,
@@ -58,6 +69,14 @@ export interface HeartbeatEvents {
   'proactive:thought': ProactiveThoughtEvent;
   'proactive:delivery-failed': ProactiveDeliveryFailedEvent;
   'jev:error': ProactiveJevErrorEvent;
+}
+
+/** The outcome-feedback hooks the heartbeat writes through. */
+export interface DeliveryOutcomeHooks {
+  /** Append a `delivered` line for a succeeded proactive delivery. */
+  recordDelivered(event: DeliveredOutcomeEvent): void;
+  /** Lazily resolve deliveries older than the engagement window as `ignored`. */
+  sweep(atMs: number): void;
 }
 
 /** Everything one heartbeat pipeline needs; all I/O is injected. */
@@ -89,8 +108,10 @@ export interface HeartbeatDeps {
   llm: LLMProvider;
   /** Optional Jev judgment provider (KairosGate); absence disables the Jev gate. */
   jev?: JevProvider;
-  /** Optional append-only audit sink; present only when the gate mode is `jev`. */
+  /** Optional append-only audit sink; present when a judgment gate is configured. */
   audit?: JevAuditSink;
+  /** Optional outcome feedback stream: records deliveries and sweeps stale ones. */
+  outcomes?: DeliveryOutcomeHooks;
   /** Context bundle builder (history tail bound by the plugin). */
   bundle: (sessionId: string, emotion: EmotionState, now: number) => ContextBundle | undefined;
   /** Sanctioned outbound path (`ctx.send`). */
@@ -128,6 +149,14 @@ export class Heartbeat {
   async tick(session: Session, now: number): Promise<void> {
     const { config, queue } = this.#deps;
 
+    // Per-tick provider usage by purpose, reset here so a previous tick's tokens
+    // can never leak into this judgment's audit line (F-COST).
+    const tickUsage: JevAuditTickUsage = {};
+
+    // Lazy outcome sweep: close deliveries that outlived the engagement window.
+    // Runs before the user-message gate so it happens even on a user-less tick.
+    this.#deps.outcomes?.sweep(now);
+
     // Sessions with no user message are not candidates. This fires before any
     // `emotion.get` so user-less sessions never create an emotion-store entry
     // (the plugin's snapshot prune relies on pristine-default states).
@@ -157,158 +186,252 @@ export class Heartbeat {
 
     // 2. Optional LLM emotion assessment, only once guardrails have passed.
     if (config.emotion.useLlmAssessment) {
-      const assessed = await this.#assessEmotion(session, emotion, now);
+      const assessment = await this.#assessEmotion(session, emotion, now);
       if (this.#deps.isStopped()) return;
-      if (assessed) {
+      if (assessment.usage !== undefined) tickUsage.assessment = toJudgmentUsage(assessment.usage);
+      if (assessment.emotion !== undefined) {
         // The user may have messaged while the assessment was in flight, and
         // the message handler couples the *current* stored state. Re-read it so
         // the merge builds on that fresh state instead of the stale pre-await
         // snapshot, which would otherwise clobber the coupling.
         const current = this.#deps.emotion.get(session.id, now);
-        emotion = mergeEmotionAssessment(current, assessed);
+        emotion = mergeEmotionAssessment(current, assessment.emotion);
         this.#deps.emotion.set(session.id, emotion);
       }
     }
 
     const decision = decide({ emotion, ...guardrails });
 
-    // 2b. Optional Jev gate (KairosGate): one batched judgment that can override
-    //     a non-skip banded outcome. Fail-open: any failure leaves `decision`
-    //     untouched. A legacy skip (< holdThreshold) never spends a Jev call.
+    // 2b. Optional second-stage gate (KairosGate): one batched judgment (Jev) or
+    //     one strict-JSON LLM completion that can override a non-skip banded
+    //     outcome. Fail-open: any failure leaves `decision` untouched and emits
+    //     `jev:error`. A legacy skip (< holdThreshold) never spends a gate call.
     //     The mode/provider check stays synchronous so the default `score` mode
     //     adds no await to the pipeline.
-    let gateOverride: DecisionOutcome | undefined;
-    if (config.decision.gate.mode === 'jev' && this.#deps.jev !== undefined) {
-      gateOverride = await this.#applyJevGate(session, emotion, decision, now, guardrails);
+    let gateResult: GateResult | undefined;
+    if (this.#shouldApplyGate()) {
+      gateResult = await this.#applyGate(session, emotion, decision, now, guardrails, tickUsage);
+    }
+    const gate = gateResult?.kind === 'applied' ? gateResult : undefined;
+
+    // Fail-open attribution (F4): when the gate ran and threw, the legacy banding
+    // still delivers — but the outcome line records the *configured* gate mode
+    // plus a `gateFailed` marker, not a misleading `score`.
+    let deliveryInfo: DeliveryOutcomeInfo;
+    if (gate !== undefined) {
+      deliveryInfo = {
+        gateMode: gate.provider,
+        legacyOutcome: gate.legacyOutcome,
+        ...(gate.pInitiate === undefined ? {} : { pInitiate: gate.pInitiate }),
+      };
+    } else if (gateResult?.kind === 'failed') {
+      deliveryInfo = {
+        gateMode: gateResult.provider,
+        legacyOutcome: gateResult.legacyOutcome,
+        gateFailed: true,
+      };
+    } else {
+      deliveryInfo = { gateMode: 'score', legacyOutcome: decision.outcome };
     }
 
-    // 3. Promote held stubs whose fresh score reached the promotion threshold.
-    //    This is the only place HOLD-band work spends an LLM call. When the gate
-    //    weighed in, its verdict owns promotion regardless of the deterministic
-    //    score: `generate` forces a held stub to promote even below the send
-    //    threshold, while `hold`/`skip` keep a deterministically-promotable stub
-    //    queued for a later tick instead of delivering it.
-    const promotionThreshold =
-      gateOverride === undefined
-        ? config.decision.sendThreshold
-        : gateOverride === 'generate'
-          ? 0
-          : Number.POSITIVE_INFINITY;
-    const rescored = queue.rescore(session.id, decision.score, promotionThreshold);
-    if (rescored.promoted.length > 0) {
-      // Never deliver more than one proactive message per tick: extras go back.
-      const reenqueueExtras = (): void => {
-        for (let i = 1; i < rescored.promoted.length; i += 1) {
-          const remaining = rescored.promoted[i];
-          if (remaining) queue.enqueue(remaining);
-        }
-      };
+    try {
+      // 3. Promote held stubs whose fresh score reached the promotion threshold.
+      //    This is the only place HOLD-band work spends an LLM call. When the gate
+      //    weighed in, its verdict owns promotion regardless of the deterministic
+      //    score: `generate` forces a held stub to promote even below the send
+      //    threshold, while `hold`/`skip` keep a deterministically-promotable stub
+      //    queued for a later tick instead of delivering it.
+      const promotionThreshold =
+        gate === undefined
+          ? config.decision.sendThreshold
+          : gate.outcome === 'generate'
+            ? 0
+            : Number.POSITIVE_INFINITY;
+      const rescored = queue.rescore(session.id, decision.score, promotionThreshold);
+      if (rescored.promoted.length > 0) {
+        // Never deliver more than one proactive message per tick: extras go back.
+        const reenqueueExtras = (): void => {
+          for (let i = 1; i < rescored.promoted.length; i += 1) {
+            const remaining = rescored.promoted[i];
+            if (remaining) queue.enqueue(remaining);
+          }
+        };
 
-      if (config.delivery.mode === 'delegate') {
+        if (config.delivery.mode === 'delegate') {
+          reenqueueExtras();
+          await this.#delegate(session, emotion, decision, now, deliveryInfo);
+          return;
+        }
+        const result = await this.#tryGenerate(session, emotion, decision, now, tickUsage);
+        if (this.#deps.isStopped()) return;
         reenqueueExtras();
-        await this.#delegate(session, emotion, decision, now);
+        if (result === undefined) return;
+        if (result.kind === 'skipped') {
+          // The stub is dropped (already removed by `rescore`).
+          this.#emitSkipped(session.id, result.reason);
+          return;
+        }
+        await this.#deliver(result.candidate, deliveryInfo);
         return;
       }
-      const result = await this.#tryGenerate(session, emotion, decision, now);
+      if (queue.size(session.id) > 0) return;
+
+      if (decision.outcome === 'skip') {
+        this.#emitSkipped(session.id, 'below_threshold');
+        return;
+      }
+
+      if (decision.outcome === 'hold') {
+        // HOLD must stay LLM-free: queue a contentless stub for a later tick.
+        const stub: HeldStub = {
+          sessionId: session.id,
+          enqueuedAt: now,
+          scoreAtEnqueue: decision.score,
+          breakdown: decision.breakdown,
+        };
+        const accepted = queue.enqueue(stub);
+        this.#deps.emit('proactive:held', {
+          sessionId: session.id,
+          score: decision.score,
+          breakdown: decision.breakdown,
+          queueSize: queue.size(session.id),
+          accepted,
+        });
+        return;
+      }
+
+      if (config.delivery.mode === 'delegate') {
+        await this.#delegate(session, emotion, decision, now, deliveryInfo);
+        return;
+      }
+
+      const result = await this.#tryGenerate(session, emotion, decision, now, tickUsage);
       if (this.#deps.isStopped()) return;
-      reenqueueExtras();
       if (result === undefined) return;
       if (result.kind === 'skipped') {
-        // The stub is dropped (already removed by `rescore`).
         this.#emitSkipped(session.id, result.reason);
         return;
       }
-      await this.#deliver(result.candidate);
-      return;
+      await this.#deliver(result.candidate, deliveryInfo);
+    } finally {
+      // Append the audit line last so it can carry the generation usage produced
+      // by the delivery branch above (F-COST). Only a completed judgment audits;
+      // a failed/absent gate leaves `auditEntry` undefined.
+      const entry = gate?.auditEntry;
+      if (entry !== undefined) {
+        if (hasTickUsage(tickUsage)) entry.tickUsage = tickUsage;
+        this.#deps.audit?.append(entry);
+      }
     }
-    if (queue.size(session.id) > 0) return;
-
-    if (decision.outcome === 'skip') {
-      this.#emitSkipped(session.id, 'below_threshold');
-      return;
-    }
-
-    if (decision.outcome === 'hold') {
-      // HOLD must stay LLM-free: queue a contentless stub for a later tick.
-      const stub: HeldStub = {
-        sessionId: session.id,
-        enqueuedAt: now,
-        scoreAtEnqueue: decision.score,
-        breakdown: decision.breakdown,
-      };
-      const accepted = queue.enqueue(stub);
-      this.#deps.emit('proactive:held', {
-        sessionId: session.id,
-        score: decision.score,
-        breakdown: decision.breakdown,
-        queueSize: queue.size(session.id),
-        accepted,
-      });
-      return;
-    }
-
-    if (config.delivery.mode === 'delegate') {
-      await this.#delegate(session, emotion, decision, now);
-      return;
-    }
-
-    const result = await this.#tryGenerate(session, emotion, decision, now);
-    if (this.#deps.isStopped()) return;
-    if (result === undefined) return;
-    if (result.kind === 'skipped') {
-      this.#emitSkipped(session.id, result.reason);
-      return;
-    }
-    await this.#deliver(result.candidate);
   }
 
   /**
-   * Second-stage Jev judgment. Runs only when the gate mode is `jev`, a provider
-   * is present, and the legacy score would not already skip. Exactly one
-   * `judge()` call is made per tick; on any failure the legacy banded outcome is
-   * kept (fail-open), `jev:error` is emitted, and `undefined` is returned so the
-   * caller leaves promotion to the deterministic score. The decision object is
-   * mutated in place so the existing generate/hold/skip branches are reused
-   * unchanged, and the mapped outcome is returned so promotion can honor the
-   * gate's verdict instead of the score.
+   * Whether a gate will actually run this tick, decided synchronously so the
+   * default `score` mode never adds an await (or a microtask) to the pipeline.
    */
-  async #applyJevGate(
+  #shouldApplyGate(): boolean {
+    const { config } = this.#deps;
+    if (config.decision.gate.mode === 'score') return false;
+    if (config.decision.gate.mode === 'jev' && this.#deps.jev === undefined) return false;
+    return true;
+  }
+
+  /**
+   * Second-stage gate judgment. Runs only when the gate mode is `jev`/`llm`, a
+   * provider is available (for `jev`), and the legacy score would not already
+   * skip. Exactly one call is made per tick; on any failure the legacy banded
+   * outcome is kept (fail-open), `jev:error` (with the failing `source`) is
+   * emitted, and `undefined` is returned so the caller leaves promotion to the
+   * deterministic score. The decision object is mutated in place so the existing
+   * generate/hold/skip branches are reused unchanged, and the mapped outcome is
+   * returned so promotion can honor the gate's verdict instead of the score.
+   */
+  async #applyGate(
     session: Session,
     emotion: EmotionState,
     decision: DecisionResult,
     now: number,
     guardrails: GuardrailInput,
-  ): Promise<DecisionOutcome | undefined> {
-    const { config, jev } = this.#deps;
+    tickUsage: JevAuditTickUsage,
+  ): Promise<GateResult | undefined> {
+    const { config } = this.#deps;
+    const jev = this.#deps.jev;
     const gate = config.decision.gate;
-    if (gate.mode !== 'jev' || jev === undefined) return undefined;
-    // A legacy skip is decisive: never spend a Jev call on it.
+    if (gate.mode === 'score') return undefined;
+    if (gate.mode === 'jev' && jev === undefined) return undefined;
+    // A legacy skip is decisive: never spend a gate call on it.
     if (decision.score < config.decision.holdThreshold) return undefined;
 
+    const provider: GateProvider = gate.mode === 'llm' ? 'llm' : 'jev';
     const legacyOutcome = decision.outcome;
-    const state = this.#jevState(session, emotion, now, guardrails);
+    const state = this.#gateState(session, emotion, now, guardrails);
     const questions = buildGateQuestions();
+    const startedAt = this.#deps.now();
 
-    let result: JudgmentResult;
     let mapped: GateMapping;
+    let answers: Record<string, unknown>;
+    let usage: JudgmentUsage | undefined;
     try {
-      result = await jev.judge({ state, questions });
-      mapped = mapGateAnswers(result.answers, gate.jevThreshold);
+      if (gate.mode === 'llm') {
+        const completion = await this.#deps.llm.complete({
+          system: GATE_SYSTEM_PROMPT,
+          messages: [
+            { role: 'user', content: `${JSON.stringify(state)}\n\n${GATE_RESPONSE_INSTRUCTION}` },
+          ],
+          temperature: 0,
+        });
+        mapped = parseLlmGateResponse(completion.content, gate.jevThreshold);
+        answers = summarizeGateAnswer(mapped);
+        const gateUsage = toJudgmentUsage(completion.usage);
+        if (gateUsage !== undefined) tickUsage.gate = gateUsage;
+      } else if (jev !== undefined) {
+        const result: JudgmentResult = await jev.judge({ state, questions });
+        mapped = mapGateAnswers(result.answers, gate.jevThreshold);
+        answers = result.answers;
+        usage = result.usage;
+        // Jev usage stays on the back-compat top-level `usage` field AND mirrors
+        // into the per-tick cost breakdown.
+        if (usage !== undefined) tickUsage.gate = usage;
+      } else {
+        return undefined;
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      this.#deps.emit('jev:error', { sessionId: session.id, reason });
-      return undefined;
+      this.#deps.emit('jev:error', {
+        sessionId: session.id,
+        reason,
+        source: gate.mode === 'llm' ? 'llm' : 'jev',
+      });
+      return { kind: 'failed', provider, legacyOutcome };
     }
 
+    const latencyMs = Math.max(0, this.#deps.now() - startedAt);
     decision.outcome = mapped.outcome;
-    this.#deps.audit?.append(
-      buildAuditEntry(session.id, now, state, questions, result, mapped, decision, legacyOutcome),
+    const auditEntry = buildAuditEntry(
+      session.id,
+      now,
+      state,
+      questions,
+      answers,
+      mapped,
+      decision,
+      legacyOutcome,
+      provider,
+      latencyMs,
+      usage,
     );
-    return mapped.outcome;
+    return {
+      kind: 'applied',
+      outcome: mapped.outcome,
+      ...(mapped.pInitiate === undefined ? {} : { pInitiate: mapped.pInitiate }),
+      provider,
+      legacyOutcome,
+      auditEntry,
+    };
   }
 
-  /** Plain facts sent to Jev; all arithmetic is resolved here, in code. */
-  #jevState(
+  /** Plain facts sent to the gate; all arithmetic is resolved here, in code. */
+  #gateState(
     session: Session,
     emotion: EmotionState,
     now: number,
@@ -349,6 +472,7 @@ export class Heartbeat {
     emotion: EmotionState,
     decision: DecisionResult,
     now: number,
+    outcome: DeliveryOutcomeInfo,
   ): Promise<void> {
     if (this.#deps.isStopped()) return;
     const directive = buildDelegateDirective({
@@ -392,6 +516,7 @@ export class Heartbeat {
     }
 
     this.#deps.sends.record(session.id, now);
+    this.#recordDelivered(session.id, now, outcome);
     this.#deps.persist?.();
   }
 
@@ -401,10 +526,11 @@ export class Heartbeat {
     emotion: EmotionState,
     decision: DecisionResult,
     now: number,
+    tickUsage: JevAuditTickUsage,
   ): Promise<ThoughtEngineResult | undefined> {
     const bundle = this.#deps.bundle(session.id, emotion, now);
     if (!bundle) return undefined;
-    return generateThought(this.#deps.llm, {
+    const result = await generateThought(this.#deps.llm, {
       sessionId: session.id,
       bundle,
       score: decision.score,
@@ -412,9 +538,11 @@ export class Heartbeat {
       persona: this.#deps.config.persona,
       now,
     });
+    if (result.usage !== undefined) tickUsage.generation = toJudgmentUsage(result.usage);
+    return result;
   }
 
-  async #deliver(candidate: ThoughtCandidate): Promise<void> {
+  async #deliver(candidate: ThoughtCandidate, outcome: DeliveryOutcomeInfo): Promise<void> {
     if (this.#deps.isStopped()) return;
     if (this.#deps.deliveryHandler) {
       // `self`/verbatim bridge delivery: await the outbound transport first so a
@@ -440,6 +568,7 @@ export class Heartbeat {
     await this.#deps.send(candidate.sessionId, candidate.content);
     const now = this.#deps.now();
     this.#deps.sends.record(candidate.sessionId, now);
+    this.#recordDelivered(candidate.sessionId, now, outcome);
     this.#deps.emit('proactive:thought', {
       sessionId: candidate.sessionId,
       content: candidate.content,
@@ -452,26 +581,44 @@ export class Heartbeat {
     this.#deps.persist?.();
   }
 
+  /** Append a `delivered` outcome line (no-op when the stream is disabled). */
+  #recordDelivered(sessionId: string, deliveredAt: number, outcome: DeliveryOutcomeInfo): void {
+    if (this.#deps.outcomes === undefined) return;
+    const event: DeliveredOutcomeEvent = {
+      type: 'delivered',
+      deliveredAt,
+      sessionId,
+      gateMode: outcome.gateMode,
+      legacyOutcome: outcome.legacyOutcome,
+    };
+    if (outcome.pInitiate !== undefined) event.pInitiate = outcome.pInitiate;
+    if (outcome.gateFailed === true) event.gateFailed = true;
+    this.#deps.outcomes.recordDelivered(event);
+  }
+
   async #assessEmotion(
     session: Session,
     emotion: EmotionState,
     now: number,
-  ): Promise<EmotionState | undefined> {
+  ): Promise<{ emotion?: EmotionState; usage?: CompletionUsage }> {
     const bundle = this.#deps.bundle(session.id, emotion, now);
-    if (!bundle) return undefined;
+    if (!bundle) return {};
     return this.#requestEmotionAssessment(bundle);
   }
 
-  async #requestEmotionAssessment(bundle: ContextBundle): Promise<EmotionState | undefined> {
+  async #requestEmotionAssessment(
+    bundle: ContextBundle,
+  ): Promise<{ emotion?: EmotionState; usage?: CompletionUsage }> {
     try {
       const result = await this.#deps.llm.complete({
         system: EMOTION_ASSESSMENT_INSTRUCTION,
         messages: [{ role: 'user', content: serializeContext(bundle) }],
         temperature: 0,
       });
-      return parseEmotionAssessment(result.content);
+      const emotion = parseEmotionAssessment(result.content);
+      return emotion === undefined ? { usage: result.usage } : { emotion, usage: result.usage };
     } catch {
-      return undefined;
+      return {};
     }
   }
 
@@ -480,10 +627,57 @@ export class Heartbeat {
   }
 }
 
-/** Outcome the Jev `gate` answer mapped to, plus the rule that fired. */
+/** Outcome the gate answer mapped to, plus the rule that fired. */
 interface GateMapping {
   outcome: DecisionOutcome;
+  /** Machine-readable mapping rule (e.g. `initiate_above_threshold`). */
   rule: string;
+  /** The raw choice the gate returned (`initiate` | `silent` | `defer`). */
+  choice: string;
+  /** The judgment's `initiate` probability, when the answer carried one. */
+  pInitiate?: number;
+}
+
+/** A successful gate override. The audit line is built here but appended by `tick`. */
+interface GateApplied {
+  kind: 'applied';
+  outcome: DecisionOutcome;
+  pInitiate?: number;
+  provider: GateProvider;
+  /** The banded outcome before the override (for the outcome stream). */
+  legacyOutcome: DecisionOutcome;
+  /** Completed judgment record, appended once the tick's usage is known. */
+  auditEntry: JevAuditEntry;
+}
+
+/** A gate that ran and threw; the caller fails open to the legacy banding. */
+interface GateFailed {
+  kind: 'failed';
+  provider: GateProvider;
+  legacyOutcome: DecisionOutcome;
+}
+
+/** Result of one gate attempt: an applied override, a failure, or absent. */
+type GateResult = GateApplied | GateFailed;
+
+/** Context the delivery paths record in the outcome stream. */
+interface DeliveryOutcomeInfo {
+  gateMode: OutcomeGateMode;
+  pInitiate?: number;
+  legacyOutcome: DecisionOutcome;
+  /** Set when this delivery was the fail-open legacy banding after a gate error. */
+  gateFailed?: boolean;
+}
+
+/** Map a provider's completion usage onto the Jev-style token pair. */
+function toJudgmentUsage(usage: CompletionUsage | undefined): JudgmentUsage | undefined {
+  if (usage === undefined) return undefined;
+  return { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
+}
+
+/** Whether a tick made at least one token-bearing provider call. */
+function hasTickUsage(usage: JevAuditTickUsage): boolean {
+  return usage.assessment !== undefined || usage.gate !== undefined || usage.generation !== undefined;
 }
 
 const GATE_INITIATE_CRITERION =
@@ -510,6 +704,25 @@ function buildGateQuestions(): Record<string, JevQuestion> {
 }
 
 /**
+ * Validate the optional `probabilities.initiate` value.
+ *
+ * An absent value is allowed (`defer`/`silent` need no probability), but a
+ * present value must be a finite number in `[0, 1]`. Out-of-range probabilities
+ * would otherwise flow into the outcome stream and calibration, where they are
+ * skipped from bins yet still counted in the total/Brier — silently corrupting
+ * the report (F3). Throwing routes the caller through the established fail-open.
+ */
+function parseInitiateProbability(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+    throw new Error(
+      `gate "initiate" probability must be a finite number in [0, 1]; got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+/**
  * Map the Jev answers to a decision outcome.
  *
  * - `initiate` with `probabilities.initiate >= threshold` → `generate`
@@ -517,9 +730,10 @@ function buildGateQuestions(): Record<string, JevQuestion> {
  * - `silent`, or `initiate` below the threshold → `skip`
  *
  * Throws when the `gate` answer is missing, the wrong discriminant, carries an
- * unknown `choice`, or an `initiate` choice lacks a finite
- * `probabilities.initiate` — so the caller's fail-open path applies and a
- * malformed-but-parseable answer can never silently masquerade as a skip.
+ * unknown `choice`, lacks a finite `probabilities.initiate` (for `initiate`), or
+ * presents an out-of-range probability — so the caller's fail-open path applies
+ * and a malformed-but-parseable answer can never silently masquerade as a skip
+ * or corrupt calibration binning.
  */
 function mapGateAnswers(
   answers: Record<string, JevAnswer>,
@@ -530,37 +744,99 @@ function mapGateAnswers(
   if (gate.type !== 'choice') {
     throw new Error(`jev gate answer "gate" has unexpected type "${gate.type}"`);
   }
+  const pInitiate = parseInitiateProbability(gate.probabilities['initiate']);
   if (gate.choice === 'initiate') {
-    const probability = gate.probabilities['initiate'];
-    if (typeof probability !== 'number' || !Number.isFinite(probability)) {
+    if (pInitiate === undefined) {
       throw new Error('jev gate answer "gate" is missing a finite "probabilities.initiate"');
     }
-    return probability >= threshold
-      ? { outcome: 'generate', rule: 'initiate_above_threshold' }
-      : { outcome: 'skip', rule: 'initiate_below_threshold' };
+    return pInitiate >= threshold
+      ? { outcome: 'generate', rule: 'initiate_above_threshold', choice: 'initiate', pInitiate }
+      : { outcome: 'skip', rule: 'initiate_below_threshold', choice: 'initiate', pInitiate };
   }
-  if (gate.choice === 'defer') return { outcome: 'hold', rule: 'defer' };
-  if (gate.choice === 'silent') return { outcome: 'skip', rule: 'silent' };
+  if (gate.choice === 'defer') {
+    return { outcome: 'hold', rule: 'defer', choice: 'defer', ...(pInitiate === undefined ? {} : { pInitiate }) };
+  }
+  if (gate.choice === 'silent') {
+    return { outcome: 'skip', rule: 'silent', choice: 'silent', ...(pInitiate === undefined ? {} : { pInitiate }) };
+  }
   throw new Error(`jev gate answer "gate" has an unknown choice ${JSON.stringify(gate.choice)}`);
 }
 
-/** Assemble one audit record for a completed judgment. */
+/**
+ * Parse the `llm` gate's strict JSON contract.
+ *
+ * Accepts an optional single code fence around the object. Throws on malformed
+ * JSON, a missing/invalid `choice`, or a missing/non-finite/out-of-range
+ * `pInitiate`, so the caller's fail-open path applies and a malformed completion
+ * can never silently masquerade as a decision or corrupt calibration binning.
+ */
+function parseLlmGateResponse(content: string, threshold: number): GateMapping {
+  let text = content.trim();
+  if (text.startsWith('```')) {
+    text = text
+      .replace(/^```[a-zA-Z0-9_-]*\s*/, '')
+      .replace(/\s*```$/, '')
+      .trim();
+  }
+  const parsed: unknown = JSON.parse(text); // throws on malformed JSON
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('llm gate response was not a JSON object');
+  }
+  const record = parsed as Record<string, unknown>;
+  const choice = record['choice'];
+  const pInitiate = record['pInitiate'];
+  if (
+    typeof pInitiate !== 'number' ||
+    !Number.isFinite(pInitiate) ||
+    pInitiate < 0 ||
+    pInitiate > 1
+  ) {
+    throw new Error('llm gate response is missing a finite "pInitiate" in [0, 1]');
+  }
+  if (choice === 'initiate') {
+    return pInitiate >= threshold
+      ? { outcome: 'generate', rule: 'llm_initiate_above_threshold', choice, pInitiate }
+      : { outcome: 'skip', rule: 'llm_initiate_below_threshold', choice, pInitiate };
+  }
+  if (choice === 'defer') return { outcome: 'hold', rule: 'llm_defer', choice, pInitiate };
+  if (choice === 'silent') return { outcome: 'skip', rule: 'llm_silent', choice, pInitiate };
+  throw new Error(`llm gate response has an unknown choice ${JSON.stringify(choice)}`);
+}
+
+/** Shape an LLM gate mapping as a Jev-style `gate` choice answer for the audit. */
+function summarizeGateAnswer(mapped: GateMapping): Record<string, unknown> {
+  const probabilities: Record<string, number> = {};
+  if (mapped.pInitiate !== undefined) probabilities['initiate'] = mapped.pInitiate;
+  return {
+    gate: {
+      type: 'choice',
+      choice: mapped.choice,
+      probabilities,
+      confidence: 1,
+    },
+  };
+}
+
+/** Assemble one audit record for a completed gate judgment. */
 function buildAuditEntry(
   sessionId: string,
   ts: number,
   state: Record<string, unknown>,
   questions: Record<string, JevQuestion>,
-  result: JudgmentResult,
+  answers: Record<string, unknown>,
   mapped: GateMapping,
   decision: DecisionResult,
   legacyOutcome: DecisionOutcome,
+  provider: GateProvider,
+  latencyMs: number,
+  usage: JudgmentUsage | undefined,
 ): JevAuditEntry {
-  return {
+  const entry: JevAuditEntry = {
     ts,
     sessionId,
     state,
     questions: Object.keys(questions),
-    answers: result.answers,
+    answers,
     mappedOutcome: mapped.outcome,
     legacyOutcome,
     score: decision.score,
@@ -570,5 +846,9 @@ function buildAuditEntry(
       silenceFactor: decision.breakdown.silenceFactor,
       frequencyLimit: decision.breakdown.frequencyLimit,
     },
+    provider,
+    latencyMs,
   };
+  if (usage !== undefined) entry.usage = usage;
+  return entry;
 }

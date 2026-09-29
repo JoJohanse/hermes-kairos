@@ -16,6 +16,7 @@
 - [Install](#install)
 - [Run](#run)
 - [Test](#test)
+- [Calibration report](#calibration-report)
 - [Install as a hermes-agent plugin](#install-as-a-hermes-agent-plugin)
   - [Delivery modes](#delivery-modes)
   - [Prerequisites](#prerequisites)
@@ -79,6 +80,13 @@ Press `Ctrl+C` to stop; the SIGINT/SIGTERM handler stops the runtime gracefully.
 
 ```bash
 npm test         # vitest run (colocated *.test.ts)
+```
+
+## Calibration report
+
+```bash
+npm run report                    # reads .hermes-data/, writes .hermes-data/reports/calibration-*.{json,md}
+npm run report -- --data-dir DIR  # custom data dir
 ```
 
 ---
@@ -234,7 +242,9 @@ reference.
 
 Set `JEV_API_KEY` (or `CMD_API_KEY`) and `plugins.proactiveChat.decision.gate.mode: "jev"` to enable the Jev gate; see the plugin README for details.
 
-> Note: up to 200 characters of your last user message are sent to the Jev provider and persisted in `jev-audit.jsonl` for calibration — scrub that file to erase user text.
+> Note: up to 200 characters of your last user message are sent to the gate provider (Jev, or your configured LLM in `llm` mode) and persisted in `jev-audit.jsonl` for calibration — scrub that file to erase user text.
+>
+> Each successful delivery also appends a privacy-safe outcome line (ids, timestamps and probabilities only — never message text) to `jev-outcomes.jsonl`; a later user reply resolves it `engaged`, otherwise a tick sweeps it `ignored` after `outcomes.engagementWindowHours` (default 24).
 
 ## How send timing is computed
 

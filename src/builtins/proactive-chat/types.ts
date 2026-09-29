@@ -113,8 +113,10 @@ export interface ProactiveDecisionConfig {
  * - `score` (default): the deterministic score band decides, exactly as before.
  * - `jev`: when the score would not already skip, a single batched Jev
  *   judgment re-vets the decision (fail-open to the score banding).
+ * - `llm`: the same insertion point, but the decision is asked of the plugin's
+ *   ordinary LLM provider with a strict JSON contract (fail-open likewise).
  */
-export type ProactiveGateMode = 'score' | 'jev';
+export type ProactiveGateMode = 'score' | 'jev' | 'llm';
 
 /** Gate configuration (see {@link ProactiveGateMode}). */
 export interface ProactiveGateConfig {
@@ -180,6 +182,18 @@ export interface ProactivePersonaConfig {
   systemPrompt: string;
 }
 
+/**
+ * Outcome feedback configuration.
+ *
+ * The append-only `jev-outcomes.jsonl` stream is always on (like the audit
+ * stream it is never snapshotted); this slice only tunes how long an outreach
+ * stays open before a sweep resolves it as `ignored`.
+ */
+export interface ProactiveOutcomesConfig {
+  /** Hours a delivery stays pending before being resolved as `ignored`. */
+  engagementWindowHours: number;
+}
+
 /** Heartbeat scheduling configuration. */
 export interface ProactiveHeartbeatConfig {
   intervalMs: number;
@@ -196,6 +210,7 @@ export interface ProactiveChatResolvedConfig {
   persona: ProactivePersonaConfig;
   persistence: ProactivePersistenceConfig;
   delivery: ProactiveDeliveryConfig;
+  outcomes: ProactiveOutcomesConfig;
 }
 
 /** Payload for the `proactive:thought` event (emitted when a thought is sent). */
@@ -258,12 +273,27 @@ export interface ProactiveDeliveryFailedEvent {
 /**
  * Payload for the `jev:error` event.
  *
- * Emitted when the Jev gate fails (transport error, malformed answer, ...).
- * The tick falls back to the legacy score banding (fail-open) and survives.
+ * Emitted when the configured gate fails (transport error, malformed answer,
+ * unparseable LLM JSON, ...). The tick falls back to the legacy score banding
+ * (fail-open) and survives. The event name is retained for back-compat; `source`
+ * distinguishes the Jev backend from the `llm` gate.
  */
 export interface ProactiveJevErrorEvent {
   sessionId: string;
   reason: string;
+  source: 'jev' | 'llm';
+}
+
+/**
+ * Payload for the `outcome:resolved` event.
+ *
+ * Emitted once per `delivered` line when it is resolved `engaged` or `ignored`.
+ * Contains no message text.
+ */
+export interface ProactiveOutcomeResolvedEvent {
+  sessionId: string;
+  outcome: 'engaged' | 'ignored' | 'negative';
+  latencyMs: number;
 }
 
 /**

@@ -16,6 +16,7 @@
 - [安装](#安装)
 - [运行](#运行)
 - [测试](#测试)
+- [校准报告](#校准报告)
 - [在 hermes-agent 中安装本插件](#在-hermes-agent-中安装本插件)
   - [投递模式](#投递模式)
   - [前置要求](#前置要求)
@@ -79,6 +80,13 @@ npm run build    # tsc → dist/   （运行：node dist/index.js）
 
 ```bash
 npm test         # vitest run（测试与源码同目录，*.test.ts）
+```
+
+## 校准报告
+
+```bash
+npm run report                    # 读取 .hermes-data/，写出 .hermes-data/reports/calibration-*.{json,md}
+npm run report -- --data-dir DIR  # 指定数据目录
 ```
 
 ---
@@ -227,7 +235,9 @@ npm test         # vitest run（测试与源码同目录，*.test.ts）
 
 设置 `JEV_API_KEY`（或 `CMD_API_KEY`）并将 `plugins.proactiveChat.decision.gate.mode` 设为 `"jev"` 即可启用 Jev 门控；详见插件 README。
 
-> 注意：你最后一条用户消息中最多 200 个字符会发送给 Jev 提供方，并保存在 `jev-audit.jsonl` 中用于校准 —— 如需抹除用户文本，请清理该文件。
+> 注意：你最后一条用户消息中最多 200 个字符会发送给门控提供方（Jev，或在 `llm` 模式下为你配置的 LLM），并保存在 `jev-audit.jsonl` 中用于校准 —— 如需抹除用户文本，请清理该文件。
+>
+> 每次成功外发还会向 `jev-outcomes.jsonl` 追加一行不含隐私的结果记录（仅 id、时间戳与概率，绝不含消息文本）；用户之后回复即记为 `engaged`，否则超过 `outcomes.engagementWindowHours`（默认 24 小时）后被周期性清扫记为 `ignored`。
 
 ## 发送时机是怎么算出来的
 

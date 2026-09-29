@@ -27,6 +27,9 @@ what to say.
 | Per-session state persistence (`JsonStore`) | done |
 | Outbound send path (`ctx.send` → `message:outbound`) | provided by kernel |
 | Delivery modes (`self` / `delegate`, `proactive:delegate`) | done |
+| Gate modes (`score` / `jev` / `llm`) | done |
+| Outcome feedback stream (`jev-outcomes.jsonl`) | done |
+| Calibration report (`npm run report`) | done |
 
 ## Heartbeat pipeline
 
@@ -207,6 +210,7 @@ otherwise unchanged:
 | --- | --- |
 | `score` (default) | The deterministic score bands to GENERATE/HOLD/SKIP, exactly as documented above. |
 | `jev` | When a Jev provider is available and the score would not already skip, **one** batched judgment can override the banded outcome. |
+| `llm` | The same insertion point and mapping, but the judgment is asked of the plugin's ordinary LLM (`ctx.llm`) with a strict JSON contract — no Jev provider required. |
 
 With `mode: "jev"` the plugin sends a single `judge()` request containing one
 `choice` gate question (`initiate`/`silent`/`defer`), plus a plain-facts state
@@ -224,20 +228,35 @@ deterministically-promotable stub queued for a later tick. An answer that is
 malformed but parseable (an unknown `choice`, or an `initiate` without a finite
 `probabilities.initiate`) throws and takes the fail-open path below.
 
-Guardrail vetoes and legacy skips never spend a Jev call; at most one `judge()`
-runs per tick. Any Jev failure (transport error, malformed answer) emits
-`jev:error` and **fails open** to the legacy score banding, so a flaky judge
-never crashes or silences the heartbeat. Completed judgments append one JSONL
-line to `<storage.dataDir>/jev-audit.jsonl` (append-only; never part of the
-`proactive-chat.json` snapshot; oversized files rotate to their last 200 lines
-on startup and whenever an append crosses the threshold).
+Guardrail vetoes and legacy skips never spend a gate call; at most one call
+runs per tick, and this holds for every gate mode. Any gate failure (transport
+error, malformed answer, unparseable LLM JSON) emits `jev:error` (carrying
+`source: "jev" | "llm"`) and **fails open** to the legacy score banding, so a
+flaky judge never crashes or silences the heartbeat.
 
-> Note: up to 200 characters of your last user message are sent to the Jev
-> provider and persisted in `jev-audit.jsonl` for calibration — scrub that file
-> to erase user text.
+In `llm` mode the gate reuses the plugin's LLM provider: a system prompt frames
+the role (a calibrated attention gate), the user message is the *same* state JSON
+the Jev gate sends plus the instruction to reply with only
+`{"choice":"initiate|silent|defer","pInitiate":<0..1>}` (temperature 0). An
+optional surrounding code fence is stripped; malformed JSON or a missing/invalid
+field throws and takes the fail-open path. In `llm` mode the gate call inherits
+the LLM provider's request timeout (default 30s) — a slow provider can hold a
+tick; the scheduler's overlap guard keeps this bounded.
+
+Completed judgments append one JSONL line to `<storage.dataDir>/jev-audit.jsonl`
+(append-only; never part of the `proactive-chat.json` snapshot; oversized files
+rotate to their last 200 lines on startup and whenever an append crosses the
+threshold). Lines carry `provider` (`jev`/`llm`), `latencyMs`, and `usage` when
+the provider reports it; LLM lines synthesize a Jev-style `answers.gate` so the
+calibration join reads one shape.
+
+> Note: up to 200 characters of your last user message are sent to the gate
+> provider (Jev, or your configured LLM in `llm` mode) and persisted in
+> `jev-audit.jsonl` for calibration — scrub that file to erase user text.
 
 Enabling the gate without a provider (no `JEV_API_KEY`) logs a config warning and
-falls back to `score` mode; the mode itself is never mutated.
+falls back to `score` mode; the mode itself is never mutated. The `llm` mode
+needs no provider (it uses `ctx.llm`).
 
 The provider is kernel-owned: set `JEV_API_KEY` (or `CMD_API_KEY`) and the
 runtime exposes it as `ctx.jev`; the bridge/plugin may also inject a provider
@@ -254,6 +273,30 @@ override for tests. Example:
   }
 }
 ```
+
+### Outcomes & calibration
+
+Every successful delivery appends a `delivered` line to
+`<storage.dataDir>/jev-outcomes.jsonl`; a later **user** message for that session
+resolves the earliest unresolved delivery as `engaged` (FIFO order), and each
+tick lazily resolves deliveries older than `outcomes.engagementWindowHours`
+(default 24) as `ignored` (at most 10 per sweep). Each resolution emits
+`outcome:resolved`. The stream is append-only, never part of the
+`proactive-chat.json` snapshot, and contains **no message text** — ids,
+timestamps and probabilities only. `'negative'` is a reserved future class (a
+manual/hermes-command annotation) that the plugin never auto-detects.
+
+A delivery whose configured gate failed and fell back to the legacy score
+banding still records that configured mode (`jev`/`llm`) plus `gateFailed: true`
+on its `delivered` line, so calibration attributes fail-open deliveries to the
+gate that was attempted rather than to a plain `score` delivery.
+
+`npm run report -- --data-dir <dir>` joins the audit and outcome streams and
+writes `<dataDir>/reports/calibration-<YYYYMMDD-HHmmss>.{json,md}`: reliability
+bins, ECE, Brier, coverage, per-mode delivery counts, a per-mode cost table
+(gate calls/tokens vs. assessment+generation tokens, with the derived gate share)
+and summed Jev token usage.
+With no data yet it prints a short "no data yet" line and writes nothing.
 
 ### Emotion
 
@@ -351,6 +394,8 @@ to restore.
 | `proactive:delegate` | `{ sessionId, directive, score, breakdown }` (delivery mode `delegate`: emitted instead of `proactive:thought`) |
 | `proactive:held` | `{ sessionId, score, breakdown, queueSize, accepted }` (no `content`: HOLD stubs are queued before generation) |
 | `proactive:skipped` | `{ sessionId, reason }` |
+| `jev:error` | `{ sessionId, reason, source: 'jev' \| 'llm' }` |
+| `outcome:resolved` | `{ sessionId, outcome: 'engaged' \| 'ignored' \| 'negative', latencyMs }` |
 
 `stimuli` is the list of transcript message ids fed to the model (provenance).
 
@@ -384,7 +429,8 @@ to restore.
       "delayedQueue": { "maxSize": 10, "maxAgeHours": 4 },
       "persona": { "systemPrompt": "<defaults to prompts.ts>" },
       "persistence": { "enabled": true, "saveIntervalTicks": 20 },
-      "delivery": { "mode": "self" }
+      "delivery": { "mode": "self" },
+      "outcomes": { "engagementWindowHours": 24 }
     }
   },
   "storage": { "dataDir": ".hermes-data" },
@@ -411,7 +457,10 @@ are replaced by defaults and reported through an optional `onWarn` callback
 | `decision.ts` | Guardrails + scoring + banding (pure) |
 | `delegate.ts` | Delegate-mode directive template (pure) |
 | `delayed-queue.ts` | Per-session HOLD stub queue with re-score/expiry/eviction/restore |
-| `jev-audit.ts` | Append-only JSONL audit log for Jev judgments (rotating) |
+| `jev-audit.ts` | Append-only JSONL audit log for gate judgments (rotating) |
+| `jsonl-log.ts` | Shared append/rotate/read JSONL primitive used by the audit + outcome streams |
+| `outcomes.ts` | Append-only delivery/outcome feedback stream + engagement tracker |
+| `calibration.ts` | Pure ECE/Brier/reliability join of audit and outcome lines |
 | `context.ts` | `ContextBundle` builder from `SessionManager` |
 | `thought-engine.ts` | Prompt construction, `SKIP` parsing, candidate creation |
 | `heartbeat.ts` | One session tick: vetoes → assessment → decision → hold/promote/deliver |

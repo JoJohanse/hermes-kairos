@@ -1,4 +1,4 @@
-import type { CompletionRequest, CompletionResult } from './types.js';
+import type { CompletionRequest, CompletionResult, CompletionUsage } from './types.js';
 
 /** Options for {@link OpenAICompatibleProvider}. */
 export interface OpenAICompatibleOptions {
@@ -18,6 +18,25 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 interface ChatCompletionResponse {
   choices?: Array<{ message?: { content?: string | null } | null } | null> | null;
   error?: { message?: string } | null;
+  usage?: { prompt_tokens?: number; completion_tokens?: number } | null;
+}
+
+/** Map the wire `usage` object to a {@link CompletionUsage}, when both counts are finite. */
+function parseUsage(
+  usage: ChatCompletionResponse['usage'],
+): CompletionUsage | undefined {
+  if (usage === null || usage === undefined) return undefined;
+  const inputTokens = usage.prompt_tokens;
+  const outputTokens = usage.completion_tokens;
+  if (
+    typeof inputTokens !== 'number' ||
+    !Number.isFinite(inputTokens) ||
+    typeof outputTokens !== 'number' ||
+    !Number.isFinite(outputTokens)
+  ) {
+    return undefined;
+  }
+  return { inputTokens, outputTokens };
 }
 
 /**
@@ -90,6 +109,7 @@ export class OpenAICompatibleProvider {
       throw new Error(`OpenAICompatibleProvider: ${data.error.message}`);
     }
     const content = data.choices?.[0]?.message?.content;
-    return { content: content ?? '' };
+    const usage = parseUsage(data.usage);
+    return usage === undefined ? { content: content ?? '' } : { content: content ?? '', usage };
   }
 }

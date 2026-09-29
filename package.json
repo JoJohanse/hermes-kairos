@@ -16,6 +16,7 @@
     "build": "tsc",
     "dev": "tsx src/index.ts",
     "bridge": "tsx src/hermes-bridge/main.ts",
+    "report": "tsx src/scripts/calibration-report.ts",
     "test": "vitest run"
   },
   "devDependencies": {

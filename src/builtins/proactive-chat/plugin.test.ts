@@ -29,6 +29,8 @@ import {
   type ProactiveChatPluginOptions,
 } from './index.js';
 import { JEV_AUDIT_FILE_NAME } from './jev-audit.js';
+import { OUTCOMES_FILE_NAME, type DeliveredOutcomeEvent, type OutcomeEvent } from './outcomes.js';
+import type { OutcomesSink } from './outcomes.js';
 import {
   PROACTIVE_CHAT_SNAPSHOT_VERSION,
   type EmotionState,
@@ -39,11 +41,25 @@ import {
   type ProactiveDeliveryFailedEvent,
   type ProactiveDeliveryHandler,
   type ProactiveHeldEvent,
+  type ProactiveOutcomeResolvedEvent,
   type ProactiveSkippedEvent,
   type ProactiveThoughtEvent,
 } from './types.js';
 
 const tempDirs: string[] = [];
+
+/**
+ * Inert outcome sink for the wiring tests: the real `OutcomesLog` would write a
+ * `jev-outcomes.jsonl` under the test's data dir, so unit tests inject a no-op
+ * stream and the dedicated `outcomes.test.ts` exercises the real log.
+ */
+const noopOutcomes: OutcomesSink = { append: () => {} };
+
+/** Construct the plugin with an inert outcome stream (overridable). */
+const PluginCtor = ProactiveChatPlugin;
+function makePlugin(options: ProactiveChatPluginOptions = {}): ProactiveChatPlugin {
+  return new PluginCtor({ outcomes: noopOutcomes, ...options });
+}
 
 /** Per-runtime temp data dir so runs never share persisted plugin state. */
 function makeDataDir(): string {
@@ -140,7 +156,7 @@ async function boot(options: BootOptions = {}): Promise<BootResult> {
     config: runtimeConfig(options.slice ?? pluginSlice(), options.dataDir),
     llm,
   });
-  const plugin = new ProactiveChatPlugin(options.pluginOptions);
+  const plugin = makePlugin(options.pluginOptions);
   runtime.register(plugin);
   const outbound: Outbound[] = [];
   const skipped: ProactiveSkippedEvent[] = [];
@@ -220,6 +236,10 @@ class MemoryFs implements JsonStoreFs {
 
   mkdir(path: string): void {
     this.dirs.add(path);
+  }
+
+  appendFile(path: string, data: string): void {
+    this.files.set(path, `${this.files.get(path) ?? ''}${data}`);
   }
 }
 
@@ -651,7 +671,7 @@ describe('ProactiveChatPlugin (integration)', () => {
         bus,
         slice: pluginSlice({ persistence: { enabled: false } }),
       });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
       plugin.init(ctx);
       expect(bus.unsubscribeCalls).toBe(0);
 
@@ -686,7 +706,7 @@ describe('ProactiveChatPlugin (integration)', () => {
           persistence: { enabled: false },
         }),
       });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
       plugin.init(ctx);
       plugin.init(ctx);
 
@@ -708,7 +728,7 @@ describe('ProactiveChatPlugin (integration)', () => {
       const { ctx, scheduler, sessions } = makePluginContext({
         slice: pluginSlice({ persistence: { enabled: false } }),
       });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
       plugin.init(ctx);
       scheduler.start();
       const session = sessions.create();
@@ -784,7 +804,7 @@ describe('ProactiveChatPlugin (integration)', () => {
       vi.setSystemTime(now);
       const fs = new MemoryFs();
       const { ctx, sessions } = makePluginContext({ fs, slice: pluginSlice() });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
       plugin.init(ctx);
       const kept = sessions.create();
       const removed = sessions.create();
@@ -812,7 +832,7 @@ describe('ProactiveChatPlugin (integration)', () => {
         fs,
         slice: pluginSlice({ persistence: { enabled: true, saveIntervalTicks: 2 } }),
       });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
       plugin.init(ctx);
       scheduler.start();
       const session = sessions.create();
@@ -856,7 +876,7 @@ describe('ProactiveChatPlugin (integration)', () => {
       });
 
       const { ctx } = makePluginContext({ fs });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
       plugin.init(ctx);
 
       expect(plugin.emotionState('bad')).toEqual(DEFAULT_EMOTION_STATE);
@@ -875,7 +895,7 @@ describe('ProactiveChatPlugin (integration)', () => {
       });
 
       const { ctx } = makePluginContext({ fs });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
       plugin.init(ctx);
 
       expect(plugin.emotionState('good')).toEqual(emotion);
@@ -941,7 +961,7 @@ describe('ProactiveChatPlugin (integration)', () => {
         fs,
         slice: pluginSlice({ persistence: { enabled: false } }),
       });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
 
       plugin.init(ctx);
       expect(fs.readCount).toBe(0);
@@ -957,7 +977,7 @@ describe('ProactiveChatPlugin (integration)', () => {
         fs,
         slice: pluginSlice({ persistence: { enabled: true, saveIntervalTicks: 100_000 } }),
       });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
       plugin.init(ctx);
       scheduler.start();
       const session = sessions.create();
@@ -998,7 +1018,7 @@ describe('ProactiveChatPlugin (integration)', () => {
         fs,
         slice: pluginSlice({ delayedQueue: { maxSize: 10, maxAgeHours: 4 } }),
       });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
       plugin.init(ctx);
 
       expect([...plugin.heldStubs('s1')]).toEqual([freshStub]);
@@ -1018,7 +1038,7 @@ describe('ProactiveChatPlugin (integration)', () => {
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
       try {
         const { ctx } = makePluginContext({ fs });
-        const plugin = new ProactiveChatPlugin();
+        const plugin = makePlugin();
         plugin.init(ctx);
 
         expect(plugin.emotionState('s1')).toBeUndefined();
@@ -1256,7 +1276,7 @@ describe('ProactiveChatPlugin (integration)', () => {
         jev,
         slice: pluginSlice({ persistence: { enabled: false } }),
       });
-      const plugin = new ProactiveChatPlugin();
+      const plugin = makePlugin();
       plugin.init(ctx);
       const session = sessions.create();
       sessions.appendMessage(session.id, 'user', 'hi');
@@ -1273,7 +1293,7 @@ describe('ProactiveChatPlugin (integration)', () => {
       const dataDir = makeDataDir();
       const warnings: ConfigWarning[] = [];
       const { ctx, sessions, bus } = makePluginContext({ slice: gateSlice(), dataDir });
-      const plugin = new ProactiveChatPlugin({ onWarn: (warning) => warnings.push(warning) });
+      const plugin = makePlugin({ onWarn: (warning) => warnings.push(warning) });
       plugin.init(ctx);
 
       expect(warnings.map((warning) => warning.field)).toEqual(['decision.gate.mode']);
@@ -1300,7 +1320,7 @@ describe('ProactiveChatPlugin (integration)', () => {
       const ctxJev = new MockJevProvider({ results: initiateChoice() });
       const optionsJev = new MockJevProvider({ results: initiateChoice() });
       const { ctx, sessions } = makePluginContext({ jev: ctxJev, slice: gateSlice() });
-      const plugin = new ProactiveChatPlugin({ jev: optionsJev, jevAudit: { append: () => {} } });
+      const plugin = makePlugin({ jev: optionsJev, jevAudit: { append: () => {} } });
       plugin.init(ctx);
       const session = sessions.create();
       sessions.appendMessage(session.id, 'user', 'hi');
@@ -1317,7 +1337,7 @@ describe('ProactiveChatPlugin (integration)', () => {
       vi.setSystemTime(new Date(2026, 0, 15, 3, 0, 0));
       const ctxJev = new MockJevProvider({ results: initiateChoice() });
       const { ctx, sessions } = makePluginContext({ jev: ctxJev, slice: gateSlice() });
-      const plugin = new ProactiveChatPlugin({ jevAudit: { append: () => {} } });
+      const plugin = makePlugin({ jevAudit: { append: () => {} } });
       plugin.init(ctx);
       const session = sessions.create();
       sessions.appendMessage(session.id, 'user', 'hi');
@@ -1326,6 +1346,157 @@ describe('ProactiveChatPlugin (integration)', () => {
       await plugin.runOnce();
 
       expect(ctxJev.requests).toHaveLength(1);
+      plugin.teardown();
+    });
+  });
+
+  describe('outcome feedback', () => {
+    it('records a delivery and resolves it engaged on the next user message (FIFO)', async () => {
+      vi.setSystemTime(new Date(2026, 0, 15, 12, 0, 0));
+      const appended: OutcomeEvent[] = [];
+      const resolvedEvents: ProactiveOutcomeResolvedEvent[] = [];
+      const { ctx, sessions, bus } = makePluginContext({
+        slice: pluginSlice({ persistence: { enabled: false } }),
+      });
+      const plugin = makePlugin({ outcomes: { append: (event) => appended.push(event) } });
+      bus.on('outcome:resolved', (payload) =>
+        resolvedEvents.push(payload as ProactiveOutcomeResolvedEvent),
+      );
+      plugin.init(ctx);
+      const session = sessions.create();
+      sessions.appendMessage(session.id, 'user', 'hi');
+
+      vi.setSystemTime(new Date(2026, 0, 15, 12, 6, 0));
+      await plugin.runOnce();
+
+      const delivered = appended.find(
+        (event): event is DeliveredOutcomeEvent => event.type === 'delivered',
+      );
+      expect(delivered?.gateMode).toBe('score');
+      expect(delivered?.sessionId).toBe(session.id);
+
+      // Pin (F2): the agent message appended by self-delivery shares the same
+      // `message:appended` subscription but must NOT resolve the delivery — a
+      // resolveOnUserMessage that ran for agent messages would already have
+      // produced a `resolved` line with resolvedAt/latencyMs 0 right here.
+      expect(appended.some((event) => event.type === 'resolved')).toBe(false);
+      expect(session.messages.filter((message) => message.role === 'agent')).toHaveLength(1);
+
+      sessions.appendMessage(session.id, 'user', 'still here');
+
+      const resolution = appended[appended.length - 1];
+      expect(resolution).toEqual({
+        type: 'resolved',
+        refDeliveredAt: delivered?.deliveredAt,
+        sessionId: session.id,
+        outcome: 'engaged',
+        resolvedAt: new Date(2026, 0, 15, 12, 6, 0).getTime(),
+        latencyMs: 0,
+      });
+      expect(resolvedEvents).toEqual([
+        { sessionId: session.id, outcome: 'engaged', latencyMs: 0 },
+      ]);
+      plugin.teardown();
+    });
+
+    it('sweeps an expired delivery to ignored on a later tick', async () => {
+      vi.setSystemTime(new Date(2026, 0, 15, 12, 0, 0));
+      const appended: OutcomeEvent[] = [];
+      const { ctx, sessions } = makePluginContext({
+        slice: pluginSlice({
+          persistence: { enabled: false },
+          outcomes: { engagementWindowHours: 0.001 },
+        }),
+      });
+      const plugin = makePlugin({ outcomes: { append: (event) => appended.push(event) } });
+      plugin.init(ctx);
+      const session = sessions.create();
+      sessions.appendMessage(session.id, 'user', 'hi');
+
+      vi.setSystemTime(new Date(2026, 0, 15, 12, 6, 0));
+      await plugin.runOnce();
+      expect(appended.some((event) => event.type === 'delivered')).toBe(true);
+
+      // 60s later the 3.6s engagement window has elapsed → ignored.
+      vi.setSystemTime(new Date(2026, 0, 15, 12, 7, 0));
+      await plugin.runOnce();
+
+      const resolution = appended.find(
+        (event) => event.type === 'resolved' && event.outcome === 'ignored',
+      );
+      expect(resolution).toBeDefined();
+      plugin.teardown();
+    });
+
+    it('replays unresolved deliveries from disk so resolution spans a restart (F1)', async () => {
+      const now = new Date(2026, 0, 15, 12, 0, 0).getTime();
+      vi.setSystemTime(now);
+      const fs = new MemoryFs();
+      const { ctx, sessions } = makePluginContext({
+        fs,
+        slice: pluginSlice({
+          persistence: { enabled: false },
+          outcomes: { engagementWindowHours: 0.001 },
+        }),
+      });
+      const engaged = sessions.create();
+      const ignored = sessions.create();
+      const file = join('data', OUTCOMES_FILE_NAME);
+      fs.files.set(
+        file,
+        [
+          JSON.stringify({
+            type: 'delivered',
+            deliveredAt: now,
+            sessionId: engaged.id,
+            gateMode: 'jev',
+            legacyOutcome: 'hold',
+          }),
+          JSON.stringify({
+            type: 'delivered',
+            deliveredAt: now - 60 * 60_000,
+            sessionId: ignored.id,
+            gateMode: 'jev',
+            legacyOutcome: 'hold',
+          }),
+        ].join('\n') + '\n',
+      );
+
+      // No `outcomes` sink override: the plugin builds a real OutcomesLog over
+      // the seeded fs and replays the pending deliveries at init.
+      const plugin = new ProactiveChatPlugin({ outcomesFs: fs });
+      plugin.init(ctx);
+
+      const readEvents = (): OutcomeEvent[] =>
+        (fs.files.get(file) ?? '')
+          .trim()
+          .split('\n')
+          .filter((line) => line !== '')
+          .map((line) => JSON.parse(line) as OutcomeEvent);
+
+      // (a) A user message resolves the replayed delivery as engaged.
+      sessions.appendMessage(engaged.id, 'user', 'hi');
+      expect(readEvents()).toContainEqual({
+        type: 'resolved',
+        refDeliveredAt: now,
+        sessionId: engaged.id,
+        outcome: 'engaged',
+        resolvedAt: now,
+        latencyMs: 0,
+      });
+
+      // (b) A later tick sweeps the stale replayed delivery as ignored.
+      vi.setSystemTime(now + 60_000);
+      await plugin.runOnce();
+      expect(
+        readEvents().some(
+          (event) =>
+            event.type === 'resolved' &&
+            event.sessionId === ignored.id &&
+            event.outcome === 'ignored',
+        ),
+      ).toBe(true);
+
       plugin.teardown();
     });
   });

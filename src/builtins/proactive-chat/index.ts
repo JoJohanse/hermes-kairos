@@ -23,6 +23,14 @@ import {
 } from './emotion.js';
 import { Heartbeat } from './heartbeat.js';
 import { JevAuditLog, type JevAuditSink } from './jev-audit.js';
+import type { JsonlFs } from './jsonl-log.js';
+import {
+  OutcomesLog,
+  OutcomeTracker,
+  pendingDeliveries,
+  type DeliveredOutcomeEvent,
+  type OutcomesSink,
+} from './outcomes.js';
 import { SendLog } from './sends.js';
 import {
   PROACTIVE_CHAT_SNAPSHOT_VERSION,
@@ -84,11 +92,22 @@ export interface ProactiveChatPluginOptions {
    */
   jev?: JevProvider;
   /**
-   * Optional audit sink override (tests). When the gate mode is `jev` and this
-   * is absent, the plugin builds a real {@link JevAuditLog} under the storage
-   * data dir.
+   * Optional audit sink override (tests). When a judgment gate is configured
+   * and this is absent, the plugin builds a real {@link JevAuditLog} under the
+   * storage data dir.
    */
   jevAudit?: JevAuditSink;
+  /**
+   * Optional outcome-stream override (tests). When absent, the plugin builds a
+   * real {@link OutcomesLog} under the storage data dir.
+   */
+  outcomes?: OutcomesSink;
+  /**
+   * Injectable filesystem for the real outcome log (tests). Only used when
+   * `outcomes` is absent, so a test can seed an on-disk stream and exercise the
+   * init-time replay of unresolved deliveries.
+   */
+  outcomesFs?: JsonlFs;
 }
 
 /**
@@ -110,6 +129,7 @@ export class ProactiveChatPlugin implements Plugin {
   #emotionStore: EmotionStore | undefined;
   #queue: DelayedQueue | undefined;
   #heartbeatModule: Heartbeat | undefined;
+  #outcomesTracker: OutcomeTracker | undefined;
   #storage: JsonStore | undefined;
   #unsubscribeMessage: Unsubscribe | undefined;
   #heartbeatTicks = 0;
@@ -121,6 +141,8 @@ export class ProactiveChatPlugin implements Plugin {
   readonly #deliveryHandler: ProactiveDeliveryHandler | undefined;
   readonly #jevOption: JevProvider | undefined;
   readonly #jevAuditOption: JevAuditSink | undefined;
+  readonly #outcomesOption: OutcomesSink | undefined;
+  readonly #outcomesFsOption: JsonlFs | undefined;
 
   constructor(options: ProactiveChatPluginOptions = {}) {
     this.#nowFn = options.now ?? (() => Date.now());
@@ -128,6 +150,8 @@ export class ProactiveChatPlugin implements Plugin {
     this.#deliveryHandler = options.deliveryHandler;
     this.#jevOption = options.jev;
     this.#jevAuditOption = options.jevAudit;
+    this.#outcomesOption = options.outcomes;
+    this.#outcomesFsOption = options.outcomesFs;
   }
 
   /** PluginContext captured at init; `undefined` before init / after teardown. */
@@ -206,7 +230,12 @@ export class ProactiveChatPlugin implements Plugin {
       };
       onWarn(warning);
     }
-    const auditEnabled = gateMode === 'jev' && jev !== undefined;
+    const auditEnabled = (gateMode === 'jev' && jev !== undefined) || gateMode === 'llm';
+
+    // Outcome feedback stream: append-only, always on, separate from the
+    // snapshot. Replayed at init so an engagement sweep can span a restart.
+    const outcomesTracker = this.#buildOutcomeTracker(ctx, config);
+    this.#outcomesTracker = outcomesTracker;
 
     // The per-session pipeline lives in its own deep module; the plugin supplies
     // the adapters (clock, stores, outbound send, event bus, persistence, stop
@@ -236,6 +265,7 @@ export class ProactiveChatPlugin implements Plugin {
       audit: auditEnabled
         ? (this.#jevAuditOption ?? new JevAuditLog({ dataDir: ctx.storage.dataDir }))
         : undefined,
+      outcomes: outcomesTracker,
       persist: () => this.#save(),
       isStopped: () => this.#stopped,
     });
@@ -266,11 +296,39 @@ export class ProactiveChatPlugin implements Plugin {
     this.#queue?.clear();
     this.#emotionStore?.clear();
     this.#heartbeatModule = undefined;
+    this.#outcomesTracker = undefined;
     this.#sends.clear();
     this.#ctx = undefined;
     this.#config = undefined;
     this.#storage = undefined;
     console.log(`[plugin] stopped ${this.name}@${this.version}`);
+  }
+
+  /**
+   * Build the outcome tracker. With an injected sink (tests) no replay happens;
+   * with the real log, unresolved deliveries are replayed from disk so an
+   * engagement sweep can span a restart.
+   */
+  #buildOutcomeTracker(ctx: PluginContext, config: ProactiveChatConfig): OutcomeTracker {
+    let sink: OutcomesSink;
+    let initialDelivered: DeliveredOutcomeEvent[];
+    if (this.#outcomesOption) {
+      sink = this.#outcomesOption;
+      initialDelivered = [];
+    } else {
+      const log = new OutcomesLog({ dataDir: ctx.storage.dataDir, fs: this.#outcomesFsOption });
+      sink = log;
+      initialDelivered = pendingDeliveries(log.read());
+    }
+    return new OutcomeTracker({
+      sink,
+      engagementWindowMs: config.outcomes.engagementWindowHours * 60 * 60 * 1000,
+      now: this.#nowFn,
+      emit: (payload) => {
+        ctx.eventBus.emit('outcome:resolved', payload);
+      },
+      initialDelivered,
+    });
   }
 
   /** Couple a user message to the session's emotion state. */
@@ -280,6 +338,10 @@ export class ProactiveChatPlugin implements Plugin {
     if (!config || !store || this.#stopped) return;
     if (typeof payload !== 'object' || payload === null) return;
     const message = (payload as { message?: Message }).message;
+    // Pin: only a USER message resolves a pending delivery. The agent messages
+    // this plugin itself appends (self delivery) also emit `message:appended`,
+    // but must never mark the plugin's own outreach as engaged — hence the role
+    // check must gate both the emotion coupling and the outcome resolution.
     if (message === undefined || message.role !== 'user') return;
     // `get` evolves the stored state to the current clock time first.
     const current = store.get(message.sessionId);
@@ -290,6 +352,10 @@ export class ProactiveChatPlugin implements Plugin {
         interactionSocialNeedReset: config.emotion.interactionSocialNeedReset,
       }),
     );
+    // A user message is engagement: resolve the session's earliest pending
+    // delivery (FIFO). Shares this one subscription — agent messages never reach
+    // here, so the plugin's own outreach cannot mark itself engaged.
+    this.#outcomesTracker?.resolveOnUserMessage(message.sessionId);
   }
 
   /**

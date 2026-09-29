@@ -36,6 +36,7 @@ const RESOLVED_DEFAULTS = {
   persona: { systemPrompt: DEFAULT_PERSONA_SYSTEM_PROMPT },
   persistence: { enabled: true, saveIntervalTicks: 20 },
   delivery: { mode: 'self' },
+  outcomes: { engagementWindowHours: 24 },
 };
 
 /** Collect warnings instead of letting them reach the console. */
@@ -337,6 +338,39 @@ describe('resolveProactiveChatConfig', () => {
     );
     expect(resolved.decision.gate.jevThreshold).toBe(0.5);
     expect(warnings).toEqual([]);
+  });
+
+  it('accepts the llm gate mode without warnings', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveProactiveChatConfig(
+      { decision: { gate: { mode: 'llm', jevThreshold: 0.5 } } },
+      { onWarn },
+    );
+    expect(resolved.decision.gate).toEqual({ mode: 'llm', jevThreshold: 0.5 });
+    expect(warnings).toEqual([]);
+  });
+
+  it('resolves the outcomes engagement window without warnings', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveProactiveChatConfig(
+      { outcomes: { engagementWindowHours: 48 } },
+      { onWarn },
+    );
+    expect(resolved.outcomes).toEqual({ engagementWindowHours: 48 });
+    expect(warnings).toEqual([]);
+  });
+
+  it('warns on a non-positive engagement window and falls back to the default', () => {
+    for (const value of [0, -3]) {
+      const { warnings, onWarn } = collector();
+      const resolved = resolveProactiveChatConfig(
+        { outcomes: { engagementWindowHours: value } },
+        { onWarn },
+      );
+      expect(resolved.outcomes.engagementWindowHours).toBe(24);
+      expect(warnings.map((warning) => warning.field)).toEqual(['outcomes.engagementWindowHours']);
+      expect(warnings[0]?.value).toBe(value);
+    }
   });
 
   it('warns on an out-of-range jevThreshold and falls back to the default', () => {
