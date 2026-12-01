@@ -228,7 +228,7 @@ What this means in practice:
    validates discovery + registration.
 2. **Sidecar is up** — the plugin polls `GET http://127.0.0.1:8671/health` and checks
    the per-boot nonce; watch the hermes log for `[kairos] sidecar is healthy` (or a
-   "did not report healthy" warning). `/health` also reports `contract: 3`, so a
+   "did not report healthy" warning). `/health` also reports `contract: 4`, so a
    mismatch with the plugin's `contract.json` is visible from either side.
 3. **Turn provenance is wired** — in `turn` mode a finished turn should reach the
    sidecar as a `turn-end`; a dropped echo logs `[kairos] dropped the echo of our own

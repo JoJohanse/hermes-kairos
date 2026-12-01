@@ -109,6 +109,9 @@ const RESOLVED_DEFAULTS = {
   outcomes: { engagementWindowHours: 24 },
   timezone: { user: '' },
   digest: { enabled: true, debounceMinutes: 4, historyMessages: 12, maxSummaryChars: 200 },
+  // Phase 3: the learned rhythm histogram and the cross-session busy guard. Off
+  // means both multipliers are exactly 1, which is the phase-1/2 behaviour.
+  rhythm: { enabled: true, halfLifeDays: 30 },
 };
 
 /** Collect warnings instead of letting them reach the console. */

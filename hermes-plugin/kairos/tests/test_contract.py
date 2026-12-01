@@ -25,7 +25,7 @@ CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
 
 def test_contract_fixture_shape():
-    assert CONTRACT["version"] == 3
+    assert CONTRACT["version"] == 4
     for section in ("transport", "auth", "routes", "nonce", "sidecarArgv", "speakPayloads", "eventPayloads", "pidfile"):
         assert section in CONTRACT
 
@@ -167,7 +167,13 @@ def test_event_payload_schema_matches_build_event():
     assert payloads["turn-end"]["originValues"] == ["reply", "outreach", "unknown"]
 
     # The deprecated type is still accepted by the lane (version-mismatch path).
-    assert tuple(payloads.keys()) == bridge.SUPPORTED_EVENT_TYPES
+    #
+    # `SUPPORTED_EVENT_TYPES` lists what *this* lane forwards to the sidecar.
+    # Contract v4 added `external-event`, which travels the other way (sidecar in,
+    # never plugin out), so it is a contract event but not a forwarding type here.
+    assert set(payloads.keys()) == set(bridge.SUPPORTED_EVENT_TYPES) | {"external-event"}
+    assert "external-event" not in bridge.SUPPORTED_EVENT_TYPES
+    assert set(payloads["external-event"]["required"]) == {"type", "sessionId", "kind", "summary"}
     assert "deprecated" in payloads["agent-message"]
     assert "deprecated" not in payloads["turn-end"]
 

@@ -80,6 +80,23 @@ describe('baseline simulation (npm run sim)', () => {
     expect(care.candidateSends).toBe(1);
   }, 90_000);
 
+  it('lands a send in the cell the user actually writes in, and stays silent while they are busy (phase 3)', async () => {
+    const cold = await runSimulation(scenario('C1').startAt, scenario('C1').options);
+    const learned = await runSimulation(scenario('R1').startAt, scenario('R1').options);
+    // The same candidate, the same week: only the learned habit differs, and it
+    // moves the send from the first 0.8 window to the evening cells (§9's
+    // "sends land in the user's rhythm" criterion, in miniature).
+    expect(cold.firstSend).toBe('Mon 09:05');
+    expect(learned.firstSend).toBe('Mon 19:00');
+
+    const busy = await runSimulation(scenario('R2').startAt, scenario('R2').options);
+    // `heat = 0` is a hard silence, so a user who is permanently mid-conversation
+    // elsewhere gets nothing at all in the week — the candidate expires unspent.
+    // The same candidate without the guard sends at 09:05 (C1), so the zero is
+    // the signal, not an accident of timing.
+    expect(busy.sends).toBe(0);
+  }, 90_000);
+
   it('reports a drift with the numbers on both sides', async () => {
     const base = scenario('B');
     const result = await runSimulation(base.startAt, base.options);

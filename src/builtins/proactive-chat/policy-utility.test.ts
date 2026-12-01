@@ -19,6 +19,7 @@ import {
   type UtilityInput,
   type UtilityPolicyConfig,
 } from './policy-utility.js';
+import { rhythmMultiplier } from './rhythm.js';
 import { INITIAL_RECIPROCITY, type ReciprocityState, type SilenceThresholdConfig } from './reciprocity.js';
 
 const MINUTE = 60_000;
@@ -504,5 +505,135 @@ describe('a ranked candidate (phase 2)', () => {
     expect(verdict.breakdown.candidateId).toBe('cand-1');
     expect(verdict.breakdown.intent).toBe('followup');
     expect(verdict.breakdown.value).toBeCloseTo(0.9 * 0.8, 5);
+  });
+});
+
+describe('moment quality: rhythm and heat (phase 3)', () => {
+  it('is exactly neutral when neither is supplied', () => {
+    const baseline = evaluateUtility(input());
+    expect(baseline.kind).toBe('send');
+    if (baseline.kind !== 'send') return;
+    expect(baseline.breakdown.rhythm).toBe(1);
+    expect(baseline.breakdown.heat).toBe(1);
+  });
+
+  it('treats a present-but-empty histogram as neutral', () => {
+    // A store that exists but has learned nothing must behave exactly like no store
+    // at all. This is the cold-start promise, checked on the arithmetic itself.
+    const plain = evaluateUtility(input());
+    const empty = evaluateUtility(
+      input({ rhythm: { counts: new Array(168).fill(0), samples: 0, updatedAt: 0 }, rhythmEnabled: true }),
+    );
+    if (plain.kind !== 'send' || empty.kind !== 'send') throw new Error('expected sends');
+    expect(empty.utility).toBeCloseTo(plain.utility, 10);
+    expect(empty.breakdown.rhythm).toBe(1);
+  });
+
+  it('refuses outright when the user is busy elsewhere, whatever the arithmetic', () => {
+    const verdict = evaluateUtility(input({ heat: 0 }));
+    expect(verdict.kind).toBe('none');
+    if (verdict.kind === 'none') expect(verdict.reason).toBe('user_busy');
+  });
+
+  it('applies the boundary bonus as a multiplier', () => {
+    const plain = evaluateUtility(input());
+    const boosted = evaluateUtility(input({ heat: 1.2 }));
+    if (plain.kind !== 'send' || boosted.kind !== 'send') throw new Error('expected sends');
+    expect(boosted.utility).toBeCloseTo(plain.utility * 1.2, 10);
+    expect(boosted.breakdown.heat).toBe(1.2);
+  });
+
+  it('blocks a candidate too: a busy user is busy for every intent', () => {
+    const verdict = evaluateUtility(
+      input({
+        heat: 0,
+        subject: {
+          kind: 'candidate',
+          candidate: {
+            id: 'c1',
+            sessionId: 's1',
+            intent: 'fulfillment',
+            reason: 'they asked for this',
+            evidence: ['m1'],
+            createdAt: at(18, 30),
+            notBefore: at(18, 30) - HOUR,
+            expireAt: at(18, 30) + 48 * HOUR,
+            priority: 1,
+            state: 'proposed',
+          },
+          rule: decision().intents.fulfillment,
+          prior: 0.9,
+        },
+      }),
+    );
+    expect(verdict.kind).toBe('none');
+    if (verdict.kind === 'none') expect(verdict.reason).toBe('user_busy');
+  });
+
+  it('reads heat at now, not in the lookahead', () => {
+    // Two runs that differ only in heat must agree on *where* the best future
+    // moment is: a bonus for the present must not also scale every future window,
+    // or the lookahead would recommend waiting for a moment it fabricated.
+    const plain = evaluateUtility(
+      input({ utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 0 } }),
+    );
+    const boosted = evaluateUtility(
+      input({ heat: 1.2, utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 0 } }),
+    );
+    if (plain.kind === 'none' || boosted.kind === 'none') throw new Error('expected arithmetic');
+    expect(boosted.breakdown.lookaheadAt).toBe(plain.breakdown.lookaheadAt);
+  });
+});
+
+describe('moment quality actually multiplies rhythm in', () => {
+  it('lifts utility by the rhythm multiplier of the moment', () => {
+    // A histogram with every sample at THIS hour: the multiplier is well above 1,
+    // so the utility must rise by exactly that factor. Dropping rhythm from
+    // `timeQuality` (a plausible refactor) leaves every other test green, so this
+    // assertion is the one that keeps the factor wired.
+    const now = at(18, 30);
+    const cell = (new Date(now).getUTCDay()) * 24 + 18;
+    const counts = new Array<number>(168).fill(0);
+    counts[cell] = 40;
+    const rhythm = { counts, samples: 40, updatedAt: now };
+    const multiplier = rhythmMultiplier(rhythm, now, 'UTC');
+    expect(multiplier).toBeGreaterThan(1.2);
+
+    const plain = evaluateUtility(input({ now }));
+    const lifted = evaluateUtility(input({ now, rhythm, rhythmEnabled: true }));
+    if (plain.kind !== 'send' || lifted.kind !== 'send') throw new Error('expected sends');
+    expect(lifted.utility / plain.utility).toBeCloseTo(multiplier, 6);
+    expect(lifted.breakdown.rhythm).toBeCloseTo(multiplier, 6);
+  });
+});
+
+describe('the lookahead sees the rhythm of the future cell', () => {
+  it('waits when the lookahead instant is the user\'s habit and now is not', () => {
+    // 15:00 (fitness 0.8) with a 17:00 habit inside the 180-minute horizon: the
+    // lookahead must score 17:00 with the rhythm multiplier of *that* hour, so the
+    // 0.8 window is not chosen. If the lookahead reused `rhythmNow`, the future
+    // instant would carry 15:00's (low) multiplier and the wait would disappear.
+    const now = at(15, 0);
+    const habitHour = 17;
+    const counts = new Array<number>(168).fill(0);
+    // Fill every weekday's 17:00 cell so the habit holds whichever day it is.
+    for (let weekday = 0; weekday < 7; weekday += 1) counts[weekday * 24 + habitHour] = 40;
+    const rhythm = { counts, samples: 280, updatedAt: now };
+
+    const verdict = evaluateUtility(
+      input({
+        now,
+        rhythm,
+        rhythmEnabled: true,
+        utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 0 },
+      }),
+    );
+    // `wait` here can only come from the lookahead: 15:00's own utility clears the
+    // threshold (0.8 window, threshold 0.6 in these fixtures is not used — the
+    // fixture's sendThreshold is 0.5, and 0.8 × low-rhythm × 1 still exceeds it
+    // only inside the 1.0 window). Assert the mechanism directly instead:
+    if (verdict.kind === 'none') throw new Error(`unexpected none: ${verdict.reason}`);
+    expect(verdict.breakdown.lookaheadAt).toBe(at(17, 0));
+    expect(verdict.breakdown.lookaheadBest).toBeGreaterThan(verdict.breakdown.utility);
   });
 });

@@ -29,6 +29,7 @@ import {
 import type { ConversationClocks } from './clocks.js';
 import { userAbsenceMs, userSideActivityAt } from './clocks.js';
 import { candidateValue, intentQuotaAllows } from './intent.js';
+import { rhythmMultiplier, type RhythmState } from './rhythm.js';
 import {
   isMutedAt,
   resumeMuted,
@@ -109,6 +110,20 @@ export interface UtilityInput {
   subject?: UtilitySubject;
   /** Sends of the subject's intent in the trailing day and week (quota check). */
   intentSends?: { today: number; week: number };
+  /**
+   * The user's learned rhythm (design doc §6.2.4). Absent, or empty, means "no
+   * opinion" and the multiplier is exactly 1 — which is what keeps the
+   * phase-1/2 behaviour byte-identical until the user has actually been observed.
+   */
+  rhythm?: RhythmState;
+  /** Whether the rhythm model is enabled in config. */
+  rhythmEnabled?: boolean;
+  /**
+   * Cross-session heat (design doc §6.4.4): `0` when the user is mid-conversation
+   * elsewhere, `1.2` just after another session's turn ended, `1` otherwise.
+   * Absent means 1.
+   */
+  heat?: number;
 }
 
 /** What the policy decided, with the arithmetic behind it. */
@@ -127,6 +142,10 @@ export interface UtilityBreakdown {
   silenceThresholdMinutes: number;
   /** The candidate considered, when this was not the fallback greeting. */
   candidateId?: string;
+  /** The rhythm multiplier applied at `now` (1 when the model is off or cold). */
+  rhythm: number;
+  /** Cross-session heat at `now` (1 neutral, 0 busy, 1.2 boundary). */
+  heat: number;
 }
 
 /** Result of one utility evaluation. */
@@ -215,11 +234,45 @@ export function countSends(
   };
 }
 
-/** Moment quality: the product of every factor that makes a moment good. */
-function timeQuality(atMs: number, input: UtilityInput, sendBudget: number): number {
+/**
+ * The rhythm multiplier for one instant, or 1 when the model is off or has no
+ * data. Split out because the lookahead evaluates a *future* cell while heat and
+ * the send budget stay anchored at `now`.
+ */
+function rhythmAt(atMs: number, input: UtilityInput): number {
+  if (input.rhythmEnabled === false || input.rhythm === undefined) return 1;
+  return rhythmMultiplier(input.rhythm, atMs, input.timeZone);
+}
+
+/** Heat is a property of *now*; a lookahead must not extrapolate it. */
+function heatAt(input: UtilityInput): number {
+  const heat = input.heat;
+  if (heat === undefined || !Number.isFinite(heat) || heat < 0) return 1;
+  return heat;
+}
+
+/**
+ * Moment quality: the product of every factor that makes a moment good
+ * (design doc §6.4.1):
+ *
+ *   timeFitness(t) × rhythm(t) × heat(t) × sendBudget(t)
+ *
+ * `heat` is read at `now` even when `atMs` is in the lookahead — a busy guard is
+ * about the present, and claiming the user will still be busy in ninety minutes
+ * would be a guess. `rhythm` *is* evaluated at `atMs`, because choosing between
+ * two otherwise equal windows is exactly what it is for.
+ */
+function timeQuality(
+  atMs: number,
+  input: UtilityInput,
+  sendBudget: number,
+  rhythmWindow: number | undefined,
+): number {
   const windows =
     input.decision.timeWindows.length > 0 ? input.decision.timeWindows : DEFAULT_TIME_WINDOWS;
-  return timeFitnessAt(atMs, windows, input.timeZone) * sendBudget;
+  const base = timeFitnessAt(atMs, windows, input.timeZone);
+  const rhythm = rhythmWindow ?? rhythmAt(atMs, input);
+  return base * rhythm * heatAt(input) * sendBudget;
 }
 
 /**
@@ -243,6 +296,12 @@ export function evaluateUtility(input: UtilityInput): UtilityDecision {
 
   // 2. Negative feedback still silences the session outright.
   if (isMutedAt(reciprocity, now)) return { kind: 'none', reason: 'muted' };
+
+  // 3. The busy guard (design doc §6.4.4) is a hard silence, not a penalty: a
+  //    user mid-conversation in another session gets `heat = 0`, which no
+  //    threshold can clear, so it is checked here rather than multiplied in.
+  //    Checked for every intent: even a promised follow-up should not interrupt.
+  if (heatAt(input) === 0) return { kind: 'none', reason: 'user_busy' };
 
   return input.subject === undefined || input.subject.kind === 'resume'
     ? evaluateResume(input)
@@ -271,7 +330,8 @@ function evaluateResume(input: UtilityInput): UtilityDecision {
   // 5. The arithmetic. `resume` has no competing candidate, so value is 1.
   const sentThisHour = input.sentThisHour;
   const sendBudget = Math.max(0.1, 1 - sentThisHour / Math.max(1, decision.maxPerHour));
-  const timeFitness = timeQuality(now, input, 1);
+  const rhythmNow = rhythmAt(now, input);
+  const timeFitness = timeQuality(now, input, 1, rhythmNow);
   const utility = timeFitness * sendBudget;
   const threshold = decision.sendThreshold;
 
@@ -328,7 +388,8 @@ function evaluateCandidate(
   }
 
   const sendBudget = Math.max(0.1, 1 - input.sentThisHour / Math.max(1, decision.maxPerHour));
-  const timeFitness = timeQuality(now, input, 1);
+  const rhythmNow = rhythmAt(now, input);
+  const timeFitness = timeQuality(now, input, 1, rhythmNow);
   const value = candidateValue(candidate, subject.prior, now);
   const utility = value * timeFitness * sendBudget;
   const threshold = rule.threshold;
@@ -386,7 +447,7 @@ function buildBreakdown(
   for (let offset = 15 * MINUTE_MS; offset <= horizonMs; offset += 15 * MINUTE_MS) {
     // The candidate's value decays with age; compare the *whole* future utility,
     // not only the moment quality, so an expiring candidate does not wait.
-    const futureQuality = timeQuality(now + offset, input, values.sendBudget);
+    const futureQuality = timeQuality(now + offset, input, values.sendBudget, undefined);
     const futureValue =
       input.subject === undefined || input.subject.kind === 'resume'
         ? values.value
@@ -412,6 +473,8 @@ function buildBreakdown(
       : Number.POSITIVE_INFINITY,
     silenceThresholdMinutes: values.thresholdMs / MINUTE_MS,
     ...(values.candidateId === undefined ? {} : { candidateId: values.candidateId }),
+    rhythm: rhythmAt(now, input),
+    heat: heatAt(input),
   };
   return { breakdown, lookaheadBest };
 }

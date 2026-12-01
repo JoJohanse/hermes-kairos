@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "description": "KAIROS sidecar <-> hermes-plugin/kairos cross-process contract. Byte-identical mirror: src/hermes-bridge/contract.json; identity is enforced by tests on both lanes.",
   "transport": {
     "contentType": "application/json",
@@ -63,6 +63,14 @@
       "originValues": ["reply", "outreach", "unknown"],
       "maxTextChars": 4000,
       "purpose": "one line per finished host turn: the assistant's reply text, so the sidecar can tell a reply from an outreach and read the reply itself"
+    },
+    "external-event": {
+      "type": "external-event",
+      "required": ["type", "sessionId", "kind", "summary"],
+      "optional": ["at"],
+      "fieldTypes": {"type": "string", "sessionId": "string", "kind": "string", "summary": "string", "at": "number"},
+      "maxTextChars": 4000,
+      "purpose": "something happened outside the conversation that a session may want to know about; the sidecar relays it on the kernel bus as external:event and leaves the meaning to plugin policy (decision.intents.event)"
     },
     "agent-message": {
       "type": "agent-message",

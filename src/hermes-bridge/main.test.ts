@@ -259,6 +259,57 @@ describe('hermes-bridge HTTP entry', () => {
     await bridge.close();
   });
 
+  it('relays an external-event on the bus without writing it into the transcript', async () => {
+    const { bridge, runtime } = setup();
+    const seen: Array<{ sessionId: string; kind: string; summary: string; at: number }> = [];
+    runtime.eventBus.on('external:event', (payload) => seen.push(payload));
+
+    const reply = await bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        body: JSON.stringify({
+          type: 'external-event',
+          sessionId: 's1',
+          kind: 'calendar',
+          summary: 'the 15:00 review starts now',
+        }),
+      }),
+    );
+    expect(reply.status).toBe(202);
+    expect(reply.body).toEqual({ ok: true });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      sessionId: 's1',
+      kind: 'calendar',
+      summary: 'the 15:00 review starts now',
+    });
+    expect(typeof seen[0]?.at).toBe('number');
+    // An event is not a message: nothing lands in the transcript, so it can never
+    // be mistaken for something the user or the agent said.
+    expect(runtime.sessions.get('s1')?.messages ?? []).toEqual([]);
+
+    await bridge.close();
+  });
+
+  it('rejects an external-event with a missing kind or a non-numeric at', async () => {
+    const { bridge } = setup();
+    for (const body of [
+      { type: 'external-event', sessionId: 's1', summary: 'x' },
+      { type: 'external-event', sessionId: 's1', kind: '', summary: 'x' },
+      { type: 'external-event', sessionId: 's1', kind: 'k' },
+      { type: 'external-event', sessionId: 's1', kind: 'k', summary: 'x', at: 'soon' },
+      { type: 'external-event', kind: 'k', summary: 'x' },
+    ]) {
+      const reply = await bridge.handleRequest(
+        request({ method: 'POST', url: '/events', body: JSON.stringify(body) }),
+      );
+      expect(reply.status, JSON.stringify(body)).toBe(400);
+    }
+    await bridge.close();
+  });
+
   it('accepts a content-less turn-end (an old host activity marker) as unknown origin', async () => {
     const { bridge, runtime } = setup();
 

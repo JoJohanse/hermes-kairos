@@ -706,3 +706,223 @@ describe('the review fixes', () => {
     }
   });
 });
+
+describe('external events become `event` candidates (phase 3)', () => {
+  it('turns a relayed event into a sendable candidate under the event intent', async () => {
+    const dataDir = makeDataDir();
+    const h = await boot({ dataDir });
+    try {
+      const session = h.runtime.sessions.create();
+      appendAt(h, session.id, 'user', 'see you at the review', now(h));
+      appendAt(h, session.id, 'agent', 'sounds good', now(h), { origin: 'reply' });
+
+      h.runtime.eventBus.emit('external:event', {
+        sessionId: session.id,
+        kind: 'calendar',
+        summary: 'the 15:00 review starts now',
+        at: now(h),
+      });
+      await h.plugin.runOnce();
+
+      expect(h.outbound).toHaveLength(1);
+      const delivered = readOutcomes(dataDir).find((event) => event.type === 'delivered');
+      expect((delivered as { intent?: string }).intent).toBe('event');
+    } finally {
+      await h.runtime.stop();
+    }
+  });
+
+  it('ignores events when nothing reads candidates (the score policy)', async () => {
+    const dataDir = makeDataDir();
+    const h = await boot({ dataDir, slice: utilitySlice({ policy: 'score' }) });
+    try {
+      const session = h.runtime.sessions.create();
+      appendAt(h, session.id, 'user', 'hi', now(h));
+      h.runtime.eventBus.emit('external:event', {
+        sessionId: session.id,
+        kind: 'calendar',
+        summary: 'a meeting starts',
+        at: now(h),
+      });
+      await h.plugin.runOnce();
+      expect(
+        readOutcomes(dataDir).filter((event) => event.type === 'delivered'),
+      ).toHaveLength(0);
+    } finally {
+      await h.runtime.stop();
+    }
+  });
+
+  it('persists the event candidate so a restart does not lose it', async () => {
+    const dataDir = makeDataDir();
+    const at = new Date(2026, 0, 15, 12, 0, 0).getTime();
+    const h = await boot({ dataDir, startAt: at });
+    try {
+      const session = h.runtime.sessions.create();
+      appendAt(h, session.id, 'user', 'see you at the review', at);
+      h.runtime.eventBus.emit('external:event', {
+        sessionId: session.id,
+        kind: 'calendar',
+        summary: 'the 15:00 review starts now',
+        at,
+      });
+      // The event alone does not create a session entry until a save runs.
+      await h.runtime.stop();
+      const entry = readSnapshot(dataDir)?.sessions[session.id];
+      expect(entry?.candidates?.some((candidate) => candidate.intent === 'event')).toBe(true);
+      // Counts and ids only: the reason is capped text, never a transcript line.
+      expect(entry?.candidates?.every((candidate) => candidate.evidence.length === 0)).toBe(true);
+    } finally {
+      await h.runtime.stop().catch(() => {});
+    }
+  });
+});
+
+describe('the learning side is actually wired (phase 3)', () => {
+  /**
+   * The rhythm and activity stores are fed from the *plugin's* message handler, so
+   * a test that only seeds them (sim R1/R2) cannot see a deleted `record` call.
+   * These tests drive real messages through the runtime and assert on the
+   * persisted histogram, which is the only externally visible consequence.
+   */
+  it('learns the user-message hour into the persisted histogram', async () => {
+    const dataDir = makeDataDir();
+    const h = await boot({ dataDir });
+    try {
+      const session = h.runtime.sessions.create();
+      // Enough messages to clear RHYTHM_MIN_SAMPLES, all at the same hour.
+      for (let index = 0; index < 6; index += 1) {
+        appendAt(h, session.id, 'user', `message ${index}`, now(h));
+        h.advance(1_000);
+      }
+      await h.runtime.stop();
+      const rhythm = readSnapshot(dataDir)?.sessions[session.id]?.rhythm;
+      expect(rhythm).toBeDefined();
+      expect((rhythm as { samples: number }).samples).toBeGreaterThanOrEqual(6);
+      const counts = (rhythm as { counts: number[] }).counts;
+      const occupied = counts.filter((count) => count > 0);
+      expect(occupied).toHaveLength(1);
+      expect(rhythm).not.toHaveProperty('text');
+    } finally {
+      await h.runtime.stop().catch(() => {});
+    }
+  });
+
+  it('does not learn anything under the score policy', async () => {
+    // `score` has no reader for the histogram, so writing it would persist state
+    // nothing consults and break the "default writes nothing new" promise.
+    const dataDir = makeDataDir();
+    const h = await boot({ dataDir, slice: utilitySlice({ policy: 'score' }) });
+    try {
+      const session = h.runtime.sessions.create();
+      for (let index = 0; index < 6; index += 1) {
+        appendAt(h, session.id, 'user', `message ${index}`, now(h));
+        h.advance(1_000);
+      }
+      await h.runtime.stop();
+      expect(readSnapshot(dataDir)?.sessions[session.id]?.rhythm).toBeUndefined();
+    } finally {
+      await h.runtime.stop().catch(() => {});
+    }
+  });
+
+  it('silences another session when this one is mid-conversation', async () => {
+    // The busy guard reads the *activity window*, which the plugin fills from the
+    // same handler as the histogram. `SessionManager.appendMessage` stamps
+    // `Date.now()`, so this test runs on the real clock — an injected one would
+    // put the stamps months away from the tick and everything would be pruned.
+    const dataDir = makeDataDir();
+    const realNow = Date.now();
+    const h = await boot({ dataDir, startAt: realNow });
+    try {
+      const busy = h.runtime.sessions.create();
+      const first = h.runtime.sessions.appendMessage(busy.id, 'user', 'first');
+      first.timestamp = realNow - 60_000;
+      const second = h.runtime.sessions.appendMessage(busy.id, 'user', 'second');
+      second.timestamp = realNow - 30_000;
+      // The plugin records the *stamp it saw*, which `appendMessage` took from the
+      // real clock a moment ago — inside the busy window either way.
+
+      const target = h.runtime.sessions.create();
+      appendAt(h, target.id, 'user', 'I will send the draft', realNow - 30 * 3_600_000);
+      appendAt(h, target.id, 'agent', 'ok', realNow - 30 * 3_600_000, { origin: 'reply' });
+      h.provider.digestPayload = JSON.stringify({
+        candidates: [
+          {
+            intent: 'event',
+            reason: 'a review starts',
+            evidence: [target.messages[0]?.id ?? 'm1'],
+            notBeforeMinutes: 0,
+            expireMinutes: 2880,
+            priority: 1,
+          },
+        ],
+      });
+
+      await h.plugin.runOnce();
+      await h.plugin.runOnce();
+      // The user is mid-conversation in `busy`, so the target's `event` candidate
+      // must not fire. Without `noteUserMessage` this sends.
+      const send = h.outbound[0] as { sessionId?: string } | undefined;
+      expect(send?.sessionId).not.toBe(target.id);
+    } finally {
+      await h.runtime.stop();
+    }
+  });
+});
+
+describe('an external event with a future timestamp cannot delete other sessions\' work', () => {
+  it('prunes against now, not the event time', async () => {
+    // A calendar integration plausibly sends the event's *scheduled start*, which
+    // can be days ahead. Pruning the (global) candidate store against that stamp
+    // would silently drop every other session's live candidate — the store is
+    // shared, so one future event would erase the whole installation's work.
+    const dataDir = makeDataDir();
+    const at = new Date(2026, 0, 15, 12, 0, 0).getTime();
+    const h = await boot({ dataDir, startAt: at });
+    try {
+      const victim = h.runtime.sessions.create();
+      appendAt(h, victim.id, 'user', 'I will send the draft', at);
+      appendAt(h, victim.id, 'agent', 'ok', at, { origin: 'reply' });
+      h.provider.digestPayload = JSON.stringify({
+        candidates: [
+          {
+            intent: 'followup',
+            reason: 'They promised a draft.',
+            evidence: [victim.messages[0]?.id ?? 'm1'],
+            notBeforeMinutes: 0,
+            expireMinutes: 2880,
+            priority: 1,
+          },
+        ],
+      });
+      await h.plugin.runOnce(); // victim now holds a live candidate
+
+      const other = h.runtime.sessions.create();
+      // A session with no user message is never evaluated, so give it one.
+      appendAt(h, other.id, 'user', 'see you at the review', at - 30 * 3_600_000);
+      h.runtime.eventBus.emit('external:event', {
+        sessionId: other.id,
+        kind: 'calendar',
+        summary: 'a review next week',
+        // Seven days ahead: the bug's trigger.
+        at: at + 7 * 24 * 3_600_000,
+      });
+
+      // Past the `followup` not-before floor (2h), so both candidates are due.
+      // The victim's follow-up and the other session's event must each be able to
+      // send: unclamped, the event's week-ahead window plus a `prune(at)` sweep
+      // would have deleted the victim's candidate outright.
+      h.advance(121 * MINUTE);
+      await h.plugin.runOnce();
+      await h.plugin.runOnce();
+
+      const delivered = readOutcomes(dataDir).filter((event) => event.type === 'delivered');
+      const sessions = new Set(delivered.map((event) => (event as { sessionId: string }).sessionId));
+      expect(sessions.has(victim.id)).toBe(true);
+      expect(sessions.has(other.id)).toBe(true);
+    } finally {
+      await h.runtime.stop();
+    }
+  });
+});

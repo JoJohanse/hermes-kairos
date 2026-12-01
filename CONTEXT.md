@@ -145,6 +145,22 @@ should use these names for modules and seams, not invented synonyms.
   `annotated` outcome line carrying only ids, the label and a timestamp. It
   re-targets the reciprocity average; `negative` starts the mute and lowers that
   intent's prior.
+- **Rhythm** — a 168-cell (weekday × hour) histogram of *when* the user writes
+  (`rhythm.ts`), decayed with `rhythm.halfLifeDays`. It scales an already-open
+  time window; it never opens one. With no data its multiplier is exactly 1.
+- **Heat** — cross-session receptivity (`heat.ts`). `0` when the user wrote ≥2
+  messages in *another* session within 10 minutes (a hard silence, not a
+  penalty), `1.2` within 20 minutes of another session's turn ending, `1`
+  otherwise. Only `heat` is read at "now"; rhythm is read at the moment being
+  judged, including future ones in the lookahead.
+- **Moment quality** — `timeFitness × rhythm × heat × sendBudget`. `sendBudget`
+  is the frequency limit, the other three are what make one open window better
+  than another.
+- **External event** — contract v4 `external-event`: something outside the
+  conversation that a session might want to hear about. Relayed on the kernel
+  bus as `external:event`, never written into the transcript, and turned into an
+  `event`-intent candidate. Its candidate carries no transcript evidence (the
+  event itself is the grounding), which is why `source: 'event'` exists.
 - **Per-intent quota** — a hard ceiling on sends of one intent per day/week,
   layered *under* `maxPerHour`/`maxPerDay`. Its sent timestamps persist
   (`intentSends`), because an in-memory-only log would reset every quota on

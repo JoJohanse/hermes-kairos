@@ -30,7 +30,7 @@ import {
   isEmotionState,
 } from './emotion.js';
 import { Heartbeat } from './heartbeat.js';
-import { IntentPriorStore } from './intent.js';
+import { IntentPriorStore, candidateWindow, defaultExpireMinutes } from './intent.js';
 import { JevAuditLog, type JevAuditSink } from './jev-audit.js';
 import type { JsonlFs } from './jsonl-log.js';
 import {
@@ -50,6 +50,8 @@ function isDeliveredEvent(event: { type?: string }): event is DeliveredOutcomeEv
 }
 import { PolicyShadowLog, type PolicyShadowSink } from './policy-shadow.js';
 import { ReciprocityStore } from './reciprocity.js';
+import { RhythmStore } from './rhythm.js';
+import { ActivityWindow } from './heat.js';
 import { SendLog } from './sends.js';
 import {
   LAST_OUTREACH_TEXT_MAX_CHARS,
@@ -93,6 +95,9 @@ function isFiniteNumber(value: unknown): value is number {
  * and for phase 2, when candidates make retention worth revisiting.
  */
 export const DORMANT_SESSION_TTL_HOURS = 24 * 7;
+
+/** How far a message stamp may be from the plugin clock and still be trusted. */
+const RECENT_STAMP_WINDOW_MS = 60 * 60_000;
 
 /** Validate the outer snapshot envelope; inner entries are guarded per-field. */
 function isSnapshot(data: unknown): data is ProactiveChatSnapshotAny {
@@ -180,6 +185,8 @@ export class ProactiveChatPlugin implements Plugin {
   #outcomesTracker: OutcomeTracker | undefined;
   #storage: JsonStore | undefined;
   #unsubscribeMessage: Unsubscribe | undefined;
+  /** Subscription to the kernel's relayed external events (contract v4). */
+  #unsubscribeExternal: Unsubscribe | undefined;
   #heartbeatTicks = 0;
   #heartbeatRunning = false;
   #stopped = false;
@@ -194,6 +201,10 @@ export class ProactiveChatPlugin implements Plugin {
   readonly #shadowOption: PolicyShadowSink | undefined;
   /** Per-session reciprocity state; survives re-init only through the snapshot. */
   readonly #reciprocity = new ReciprocityStore();
+  /** Phase 3: the learned rhythm histogram (counts only, never text). */
+  readonly #rhythm = new RhythmStore();
+  /** Phase 3: recent user messages / turn ends across sessions, for the busy guard. */
+  readonly #activity = new ActivityWindow();
   /** Phase 2: digest proposals, their lifecycle, and the intent bookkeeping. */
   readonly #candidates = new CandidateStore();
   readonly #openLoops = new OpenLoopStore();
@@ -261,6 +272,8 @@ export class ProactiveChatPlugin implements Plugin {
     // the session, and a live subscription would double-apply message coupling.
     this.#sends.clear();
     this.#reciprocity.clear();
+    this.#rhythm.clear();
+    this.#activity.clear();
     this.#candidates.clear();
     this.#openLoops.clear();
     this.#intentPriors.clear();
@@ -269,6 +282,8 @@ export class ProactiveChatPlugin implements Plugin {
     this.#digestInFlight.clear();
     this.#unsubscribeMessage?.();
     this.#unsubscribeMessage = undefined;
+    this.#unsubscribeExternal?.();
+    this.#unsubscribeExternal = undefined;
     const onWarn = this.#onWarn ?? defaultConfigWarn;
     const config = resolveProactiveChatConfig(ctx.config['proactiveChat'], { onWarn });
     this.#config = config;
@@ -373,6 +388,14 @@ export class ProactiveChatPlugin implements Plugin {
         counts: (sessionId, intent, atMs) => this.#intentSends.counts(sessionId, intent, atMs),
         record: (sessionId, intent, atMs) => this.#intentSends.record(sessionId, intent, atMs),
       },
+      rhythm: {
+        get: (sessionId, atMs, halfLifeDays) => this.#rhythm.get(sessionId, atMs, halfLifeDays),
+        record: (sessionId, at, halfLifeDays, timeZone) =>
+          this.#rhythm.record(sessionId, at, halfLifeDays, timeZone),
+      },
+      activity: {
+        snapshot: (atMs) => this.#activity.snapshot(atMs),
+      },
       lastOutreach: {
         get: (sessionId) => this.#lastOutreach.get(sessionId),
         set: (sessionId, text, at) => {
@@ -400,6 +423,18 @@ export class ProactiveChatPlugin implements Plugin {
       this.#handleMessageAppended(payload);
     });
 
+    // Contract v4: an external event becomes a candidate of the `event` intent.
+    // The plugin decides what the event means; the kernel and the bridge only
+    // relay it. Subscribed only when a policy that reads candidates is active:
+    // `score` never consults the candidate store, so an event there would be
+    // work with no consumer — and `plugin.test.ts` pins that the plugin holds
+    // exactly one subscription under the default policy.
+    if (config.decision.policy !== 'score') {
+      this.#unsubscribeExternal = ctx.eventBus.on('external:event', (payload) => {
+        this.#handleExternalEvent(payload);
+      });
+    }
+
     ctx.scheduler.registerTask({
       name: PROACTIVE_CHAT_TASK_NAME,
       intervalMs: config.heartbeat.intervalMs,
@@ -413,6 +448,8 @@ export class ProactiveChatPlugin implements Plugin {
     this.#stopped = true;
     this.#unsubscribeMessage?.();
     this.#unsubscribeMessage = undefined;
+    this.#unsubscribeExternal?.();
+    this.#unsubscribeExternal = undefined;
     this.#ctx?.scheduler.cancelTask(PROACTIVE_CHAT_TASK_NAME);
     if (this.#config?.persistence.enabled) this.#save();
     this.#queue?.clear();
@@ -421,6 +458,8 @@ export class ProactiveChatPlugin implements Plugin {
     this.#outcomesTracker = undefined;
     this.#sends.clear();
     this.#reciprocity.clear();
+    this.#rhythm.clear();
+    this.#activity.clear();
     this.#candidates.clear();
     this.#openLoops.clear();
     this.#intentPriors.clear();
@@ -533,6 +572,16 @@ export class ProactiveChatPlugin implements Plugin {
     // user-role filter below because a turn-end is an `agent` message.
     if (this.#isTurnEnd(message)) {
       this.#digestScheduler?.noteTurnEnd(message.sessionId, this.#nowFn());
+      // A finished turn is a *boundary*: for the next 20 minutes another session
+      // may reach this user at `heat = 1.2` (design doc §6.4.4). Gated the same
+      // way as the histogram: `score` has no reader for it.
+      if (this.#config?.rhythm.enabled === true && this.#config.decision.policy !== 'score') {
+        const turnNow = this.#nowFn();
+        const turnTrusted =
+          Number.isFinite(message.timestamp) &&
+          Math.abs(turnNow - message.timestamp) <= RECENT_STAMP_WINDOW_MS;
+        this.#activity.noteTurnEnd(message.sessionId, turnTrusted ? message.timestamp : turnNow);
+      }
       return;
     }
     // Pin: only a USER message resolves a pending delivery. The agent messages
@@ -560,6 +609,97 @@ export class ProactiveChatPlugin implements Plugin {
     // A user message pushes a not-yet-run digest forward, so a burst of turns
     // collapses into one summary (design doc §6.2.3).
     this.#digestScheduler?.noteUserMessage(message.sessionId, this.#nowFn());
+    // Phase 3 signals. The rhythm histogram learns *when* this user writes (counts
+    // only, never text) and the activity window feeds the busy guard, which reads
+    // every session but the one being judged.
+    this.#noteActivity(message);
+  }
+
+  /**
+   * Turn one relayed external event into an `event`-intent candidate.
+   *
+   * The event is not a message: nothing is appended to the transcript, so the
+   * user never "said" it and the digest never has to explain it. What it becomes
+   * is a candidate the policy might send — with the event's own summary as its
+   * reason and no message evidence, because there is no transcript line to cite.
+   * The `event` intent's rules (θ 0.5, 2/day, 24h expiry) bound it like any other.
+   *
+   * Candidates of this kind are only useful under `utility`/`utility-shadow`:
+   * `score` never reads the candidate store, so nothing is created there.
+   */
+  #handleExternalEvent(payload: unknown): void {
+    const config = this.#config;
+    if (!config || this.#stopped) return;
+    if (config.decision.policy === 'score') return;
+    if (typeof payload !== 'object' || payload === null) return;
+    const event = payload as { sessionId?: unknown; kind?: unknown; summary?: unknown; at?: unknown };
+    if (typeof event.sessionId !== 'string' || event.sessionId === '') return;
+    if (typeof event.summary !== 'string' || event.summary.trim() === '') return;
+    const now = this.#nowFn();
+    // The event's `at` is when the *thing happened*, which may be in the future (a
+    // calendar entry for next week) or stale (a retried delivery). It anchors the
+    // candidate's window, but it must never move the clock: `prune` is global (it
+    // walks every session), so pruning against a far-future event would silently
+    // delete other sessions' live candidates. Clamp it to `now` and prune against
+    // `now`.
+    const rawAt = typeof event.at === 'number' && Number.isFinite(event.at) ? event.at : now;
+    const at = Math.min(rawAt, now);
+    const rule = config.decision.intents.event;
+    // The intent's own not-before floor applies here too: an operator who sets
+    // `decision.intents.event.notBeforeMinutes` expects it honored.
+    const window = candidateWindow(at, rule, rule.notBeforeMinutes, defaultExpireMinutes(rule));
+    const summary = event.summary.trim().slice(0, config.digest.maxSummaryChars);
+    this.#candidates.add(event.sessionId, [
+      {
+        id: `ev${at.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        sessionId: event.sessionId,
+        intent: 'event',
+        reason: summary,
+        // No transcript evidence: an external event cites nothing the user said,
+        // and inventing an id would defeat the evidence gate everywhere else.
+        // `source` is what makes an evidence-free candidate legal.
+        evidence: [],
+        source: 'event',
+        createdAt: at,
+        notBefore: window.notBefore,
+        expireAt: window.expireAt,
+        // An external fact is harder evidence than a digest inference, so it ranks
+        // at the top of what its intent's prior allows. With the shipped `event`
+        // prior (0.6) this is 1.0 × 0.6 = 0.6, which clears θ (0.5).
+        priority: 1,
+        state: 'proposed',
+      },
+    ]);
+    // Prune against *now*, never against the event's own timestamp (see above).
+    this.#candidates.prune(now);
+  }
+
+  /**
+   * Feed the phase-3 signals from one user-role message.
+   *
+   * Both stores are fed here and only here, so they cannot drift: the histogram
+   * learns the message's *time*, and the activity window learns that this session
+   * was active (which silences the busy guard for every *other* session).
+   */
+  #noteActivity(message: Message): void {
+    const config = this.#config;
+    if (config === undefined || !config.rhythm.enabled) return;
+    // `score` never reads either store, so writing them there would only persist
+    // ~1KB of histogram per session that nothing ever consults — and it would
+    // break the "default deployment writes no new state" promise.
+    if (config.decision.policy === 'score') return;
+    // The stamp is trusted only when it is close to the plugin's own clock. The
+    // bridge and `SessionManager` stamp `Date.now()`, which can sit far from an
+    // injected clock in tests; a stamp months away would land in a cell no tick
+    // reads and be pruned out of the activity window immediately. Anything
+    // implausible falls back to `now`, which is the honest reading.
+    const now = this.#nowFn();
+    const trusted =
+      Number.isFinite(message.timestamp) &&
+      Math.abs(now - message.timestamp) <= RECENT_STAMP_WINDOW_MS;
+    const at = trusted ? message.timestamp : now;
+    this.#rhythm.record(message.sessionId, at, config.rhythm.halfLifeDays, config.timezone.user);
+    this.#activity.noteUserMessage(message.sessionId, at);
   }
 
   /**
@@ -812,6 +952,8 @@ export class ProactiveChatPlugin implements Plugin {
       // file, and every one of them defaults to "nothing learned yet").
       this.#candidates.restore(sessionId, raw.candidates);
       this.#openLoops.restore(sessionId, raw.openLoops);
+      // Counts only: the histogram stores when, never what.
+      this.#rhythm.restore(sessionId, raw.rhythm);
       this.#intentPriors.restore(sessionId, raw.intentPriors);
       this.#intentSends.restore(sessionId, raw.intentSends, now);
       if (raw.lastOutreachText !== undefined && raw.lastOutreachText !== '') {
@@ -856,6 +998,7 @@ export class ProactiveChatPlugin implements Plugin {
         ...this.#intentPriors.sessions(),
         ...this.#intentSends.sessions(),
         ...this.#lastOutreach.keys(),
+        ...this.#rhythm.sessions(),
       ]);
       for (const sessionId of ids) {
         if (liveIds && !liveIds.has(sessionId)) continue;
@@ -870,6 +1013,7 @@ export class ProactiveChatPlugin implements Plugin {
         const intentPriors = this.#intentPriors.serialize(sessionId);
         const intentSends = this.#intentSends.serialize(sessionId, now);
         const lastOutreach = this.#lastOutreach.get(sessionId);
+        const rhythm = this.#rhythm.serialize(sessionId, now, config.rhythm.halfLifeDays);
         // Drop entries that carry no signal: a pristine-default emotion with no
         // sends, no held stubs, a cold-start reciprocity and no phase-2 state is
         // indistinguishable from a fresh session.
@@ -881,7 +1025,8 @@ export class ProactiveChatPlugin implements Plugin {
           openLoops === undefined &&
           intentPriors === undefined &&
           intentSends === undefined &&
-          lastOutreach === undefined &&
+          lastOutreach === undefined
+          && rhythm === undefined &&
           isDefaultEmotion(emotion)
         ) {
           continue;
@@ -896,6 +1041,7 @@ export class ProactiveChatPlugin implements Plugin {
           ...(openLoops === undefined ? {} : { openLoops }),
           ...(intentPriors === undefined ? {} : { intentPriors }),
           ...(intentSends === undefined ? {} : { intentSends }),
+          ...(rhythm === undefined ? {} : { rhythm }),
           ...(lastOutreach === undefined
             ? {}
             : { lastOutreachText: lastOutreach.text, lastOutreachAt: lastOutreach.at }),

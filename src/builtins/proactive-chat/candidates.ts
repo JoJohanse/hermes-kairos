@@ -74,6 +74,9 @@ export function isOutreachCandidate(value: unknown): value is OutreachCandidate 
     typeof record['reason'] === 'string' &&
     Array.isArray(record['evidence']) &&
     record['evidence'].every((entry) => typeof entry === 'string') &&
+    // Only an `event` candidate may arrive with no transcript evidence; a
+    // digest candidate without evidence would be a fabricated follow-up.
+    (record['evidence'].length > 0 || record['source'] === 'event') &&
     typeof record['createdAt'] === 'number' &&
     typeof record['notBefore'] === 'number' &&
     typeof record['expireAt'] === 'number' &&

@@ -39,6 +39,8 @@ import { GateMemo, gateFingerprint, type GateVerdict } from './gate-memo.js';
 import type { GateProvider, JevAuditEntry, JevAuditSink, JevAuditTickUsage } from './jev-audit.js';
 import type { DeliveredOutcomeEvent, OutcomeGateMode, OutcomeResolution } from './outcomes.js';
 import type { PolicyShadowSink } from './policy-shadow.js';
+import { readHeat, type OtherSessionActivity } from './heat.js';
+import type { RhythmState } from './rhythm.js';
 import {
   evaluateUtility,
   countSends,
@@ -165,6 +167,19 @@ export interface HeartbeatDeps {
   };
   /** Optional `utility-shadow` sink: what the utility policy would have sent. */
   shadow?: PolicyShadowSink;
+  /**
+   * Phase 3: the user's learned rhythm and the cross-session activity the busy
+   * guard reads. Both absent means the neutral multiplier 1, which keeps the
+   * phase-1/2 behaviour byte-identical.
+   */
+  rhythm?: {
+    get(sessionId: string, now: number, halfLifeDays: number): RhythmState;
+    record(sessionId: string, at: number, halfLifeDays: number, timeZone?: string): void;
+  };
+  /** Other sessions' recent activity, for `readHeat` (design doc §6.4.4). */
+  activity?: {
+    snapshot(now: number): Map<string, OtherSessionActivity>;
+  };
   /**
    * Phase-2 candidate layer: the digest's proposals and the per-intent send log.
    * Absent means the phase-1 behaviour — `resume` only, no candidate ranking, no
@@ -536,6 +551,9 @@ export class Heartbeat {
       sentThisHour: counters.sentThisHour,
       sentToday: counters.sentToday,
       openOutreach: this.#deps.outcomes?.hasPending?.(session.id) === true,
+      // Phase 3 moment quality. Both default to neutral when their stores are
+      // absent, so a bare `Heartbeat` (unit tests, phase-1/2 sims) is unchanged.
+      ...this.#momentQuality(session.id, now),
       ...(subject === undefined ? {} : { subject }),
       ...(intentSends === undefined ? {} : { intentSends }),
     });
@@ -695,6 +713,29 @@ export class Heartbeat {
       // tick's usage is known, and a reused verdict only when tokens were spent.
       this.#appendGateAudit(gateAttempt, tickUsage);
     }
+  }
+
+  /**
+   * The rhythm and heat inputs for one tick.
+   *
+   * `rhythm` is per user, so it is read for this session; `heat` is *about*
+   * other sessions, so it reads every session's activity and excludes this one
+   * (talking to us here is `recent_activity`'s job).
+   */
+  #momentQuality(
+    sessionId: string,
+    now: number,
+  ): { rhythm?: RhythmState; rhythmEnabled: boolean; heat: number } {
+    const config = this.#deps.config.rhythm;
+    if (!config.enabled) return { rhythmEnabled: false, heat: 1 };
+    const rhythm = this.#deps.rhythm?.get(sessionId, now, config.halfLifeDays);
+    const activity = this.#deps.activity?.snapshot(now);
+    const heat = activity === undefined ? 1 : readHeat(sessionId, activity, now).heat;
+    return {
+      rhythmEnabled: true,
+      ...(rhythm === undefined ? {} : { rhythm }),
+      heat,
+    };
   }
 
   /**

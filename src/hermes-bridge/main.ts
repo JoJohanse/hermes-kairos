@@ -168,7 +168,7 @@ type CallbackPayload =
  * `contract.json`'s `version`; reported by `GET /health` so a version mismatch is
  * diagnosable from either lane.
  */
-export const BRIDGE_CONTRACT_VERSION = 3;
+export const BRIDGE_CONTRACT_VERSION = 4;
 
 /** Per-request callback timeout. */
 export const CALLBACK_TIMEOUT_MS = 5_000;
@@ -403,12 +403,13 @@ async function handleEvents(deps: ResolvedBridgeDeps, body: string): Promise<Bri
   const sessionId = parsed['sessionId'];
 
   if (type === 'turn-end') return handleTurnEnd(deps, parsed);
+  if (type === 'external-event') return handleExternalEvent(deps, parsed);
 
   const content = parsed['content'];
   if (type !== 'user-message' && type !== 'agent-message') {
     return {
       status: 400,
-      body: { error: "type must be 'user-message', 'turn-end' or 'agent-message'" },
+      body: { error: "type must be 'user-message', 'turn-end', 'external-event' or 'agent-message'" },
     };
   }
   if (typeof sessionId !== 'string' || sessionId.trim() === '') {
@@ -454,6 +455,46 @@ export const MAX_TURN_TEXT_CHARS = 4000;
 
 function clipTurnText(value: string): string {
   return value.length <= MAX_TURN_TEXT_CHARS ? value : value.slice(0, MAX_TURN_TEXT_CHARS);
+}
+
+/**
+ * `external-event`: something happened outside the conversation that a session
+ * may want to know about (a calendar entry starting, a build finishing).
+ *
+ * The bridge validates and relays; it does **not** decide what the event means.
+ * That stays plugin policy (`decision.intents.event`), so an event no plugin
+ * understands costs nothing. Emitted on the kernel bus rather than written into
+ * the transcript: an event is not a message, and storing it there would make it
+ * look like the user or the agent had said it.
+ */
+async function handleExternalEvent(
+  deps: ResolvedBridgeDeps,
+  parsed: Record<string, unknown>,
+): Promise<BridgeResponse> {
+  const sessionId = parsed['sessionId'];
+  if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+    return { status: 400, body: { error: 'sessionId must be a non-empty string' } };
+  }
+  const kind = parsed['kind'];
+  const summary = parsed['summary'];
+  if (typeof kind !== 'string' || kind.trim() === '') {
+    return { status: 400, body: { error: 'kind must be a non-empty string' } };
+  }
+  if (typeof summary !== 'string') {
+    return { status: 400, body: { error: 'summary must be a string' } };
+  }
+  const at = parsed['at'];
+  if (at !== undefined && (typeof at !== 'number' || !Number.isFinite(at))) {
+    return { status: 400, body: { error: 'at must be a finite number when present' } };
+  }
+  deps.runtime.sessions.getOrCreate(sessionId);
+  deps.runtime.eventBus.emit('external:event', {
+    sessionId,
+    kind: clipTurnText(kind),
+    summary: clipTurnText(summary),
+    at: at ?? deps.now(),
+  });
+  return { status: 202, body: { ok: true } };
 }
 
 /**

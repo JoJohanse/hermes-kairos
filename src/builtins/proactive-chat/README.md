@@ -36,6 +36,9 @@ what to say.
 | Outreach brief (`brief.ts`) | done (phase 2) |
 | Reaction labels (`annotated` outcome line) | done (phase 2) |
 | Per-intent calibration report | done (phase 2) |
+| Rhythm histogram (`rhythm.ts`) | done (phase 3) |
+| Busy guard + boundary bonus (`heat.ts`) | done (phase 3) |
+| External events (contract v4 `external-event`) | done (phase 3) |
 | Three conversation clocks (`clocks.ts`) | done |
 | Reciprocity + adaptive silence threshold (`reciprocity.ts`) | done |
 | Utility policy with lookahead and jitter (`policy-utility.ts`) | done |
@@ -220,7 +223,8 @@ U(t)  =  value × timeFitness(t) × rhythm(t) × heat(t) × sendBudget(t)
 ```
 
 Phase-1 simplifications: the only intent is `resume`, so `value = 1` and θ is
-`decision.sendThreshold`; `rhythm` and `heat` are not modelled and stay `1`.
+`decision.sendThreshold`; phase 3 multiplies in `rhythm` (learned habit) and
+`heat` (cross-session busy guard / boundary bonus), both exactly `1` at cold start.
 `sendBudget` is `max(0.1, 1 − sentThisHour / maxPerHour)`. Phase 2 adds ranked
 candidates, where `value = priority × intentPrior × freshness`.
 
@@ -695,6 +699,8 @@ still apply at use time).
 | `intent.ts` | Intent rules/priors, candidate value and ranking, gate back-off (pure) + the prior store |
 | `candidates.ts` | Candidate and open-loop stores, per-intent send log (in-memory, plain-data snapshot shape) |
 | `brief.ts` | Outreach brief: intent, reason, grounded evidence, tone — plus the `resume` compatibility shape |
+| `rhythm.ts` | 168-cell weekday×hour histogram of when the user writes, and its neutral-at-cold-start multiplier (pure) + store |
+| `heat.ts` | Busy guard, boundary bonus, and the cross-session activity window (pure) |
 | `delayed-queue.ts` | Per-session HOLD stub queue with re-score/expiry/eviction/restore |
 | `jev-audit.ts` | Append-only JSONL audit log for gate judgments (rotating) |
 | `jsonl-log.ts` | Shared append/rotate/read JSONL primitive used by the audit + outcome + shadow streams |

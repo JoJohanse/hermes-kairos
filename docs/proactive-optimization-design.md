@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 阶段 0、1、2 已实现（2026-12-01）；四项关键决策已确认（§2），D4 的自回声验证已完成并复现（§8.1）。实现与本文原设计的三处偏离见 §6.4.2（`outreach_pending`）、§6.5.1（休眠会话保留）与 §6.3.2（不可达候选的过滤）。阶段 3–4 仍为提案 |
+| 状态 | 阶段 0、1、2、3 已实现（2026-12-01）；四项关键决策已确认（§2），D4 的自回声验证已完成并复现（§8.1）。实现与本文原设计的偏离见 §6.4.2（`outreach_pending`）、§6.5.1（休眠会话保留）、§6.3.2（不可达候选的过滤与 θ ≤ 先验）、§6.2.4（节律基线）与 §6.4.4（忙碌守卫是硬否决）。阶段 4 仍为提案 |
 | 日期 | 2026-11-30。§8.1 的验证记录写于 2026-12-01，实验于 2026-11-30 进行 |
 | 基线 | `afc969b` |
 | 范围 | `src/builtins/proactive-chat/`、`src/hermes-bridge/`、`hermes-plugin/kairos/`，以及内核的两处加法改动（§6.7） |
@@ -150,7 +150,8 @@ post_llm_call ──────────────► turn-end ───�
 | `intent.ts` | 新 | 2 | 意图枚举与策略表（阈值、配额、时效） |
 | `digest.ts` | 新 | 2 | 摘要请求的构造、解析与校验 |
 | `candidates.ts` | 新 | 2 | 候选与开环的生命周期、确定性选择 |
-| `rhythm.ts` | 新 | 3 | 节律直方图 |
+| `rhythm.ts` | 新 | **3（已实现）** | 168 格节律直方图与中性倍数 |
+| `heat.ts` | 新 | **3（已实现）** | 忙碌守卫、断点加成、跨会话活动窗口 |
 | `heartbeat.ts` | 改 | 0、**1（已实现）**、2 | gate 记忆与用户时区（阶段 0）；`#tickUtility` 策略分支、`applyResolution`、`noteUserPresence`、`#appendGateAudit`（阶段 1）；候选裁决 |
 | `decision.ts` | 改 | 0 | 带时区的时钟函数（阶段 0）。阶段 1 **没有改动它**：`utility` 只是复用它的 `evaluateGuardrails`、`timeFitnessAt` 与 `DEFAULT_TIME_WINDOWS`，`score` 路径不动 |
 | `gate-memo.ts` | 新 | 0 | 纯函数：状态指纹、最小间隔、沿用上次裁决 |
@@ -159,7 +160,7 @@ post_llm_call ──────────────► turn-end ───�
 | `src/scripts/sim.ts` | 新 | **0（已实现）、1（U1/U2）** | 基线仿真与 `npm run sim` |
 | `index.ts` | 改 | 0、**1（已实现）**、2 | 用户消息时作废 gate 裁决、按时区构造上下文（阶段 0）；互惠状态接线、快照 v2 与 v1 迁移、`hasPending`（阶段 1）；摘要编排、agent 消息耦合 |
 | `config.ts`、`types.ts` | 改 | 0–**1（已实现）**–3 | 新字段与新类型 |
-| `src/hermes-bridge/main.ts`、`contract.json` | 改 | 0、**1（已实现）** | 标记与回声防护（阶段 0，契约 `version: 2`）；`turn-end`、`/health.contract`（阶段 1，契约 `version: 3`） |
+| `src/hermes-bridge/main.ts`、`contract.json` | 改 | 0、**1（已实现）**、**3（已实现）** | 标记与回声防护（阶段 0，契约 `version: 2`）；`turn-end`、`/health.contract`（阶段 1，契约 `version: 3`）；`external-event`（阶段 3，契约 `version: 4`） |
 | `hermes-plugin/kairos/bridge.py`、`tests/contract.json`、`plugin.yaml` | 改 | 0、**1（已实现）** | 回声防护（阶段 0）；`post_llm_call` → `turn-end`、回合登记（阶段 1） |
 
 纯模块（`clocks`、`reciprocity`、`policy-utility`、`policy-shadow` 的纯部分，以及阶段 2 的 `intent`、`candidates`、`rhythm`、`digest` 的解析部分）不导入运行时单例，时钟与 I/O 全部在边界注入，与现有 `decision`、`emotion`、`delayed-queue` 的约定一致。
@@ -360,11 +361,26 @@ LLM 调用失败不重试；该段对话没有摘要，`resume` 兜底策略不�
 
 #### 6.2.4 节律（阶段 3）
 
-按（星期 × 小时）统计用户消息的 168 格直方图，半衰期 `rhythm.halfLifeDays`（30 天）指数遗忘，归一化后与静态时窗混合，样本权重不足时退回静态时窗：
+**已实现**（`rhythm.ts`：`cellFor`、`recordMessage`、`decayRhythm`、`rhythmMultiplier`、`RhythmStore`）。按（星期 × 小时）统计用户消息的 168 格直方图，半衰期 `rhythm.halfLifeDays`（30 天）指数遗忘，样本权重不足时退回中性：
 
 ```
 rhythm(t) = (w × norm(hist)[t] + w0 × windows(t)) / (w + w0)      // w 为样本量，w0 = 20
 ```
+
+**偏离：不与静态时窗混合，而是与「用户自己的基线」比较。** 上式把静态时窗算进 `rhythm`，而 §6.4.1 又把 `rhythm` 与 `timeFitness` 相乘——同一个时窗因此被计两次，且 `rhythm` 在静态时窗关闭的时刻仍会给出正值，与「只缩放已开时刻」的语义冲突。实现改为：
+
+```
+baseline  = max(1, observed / 168)              // 用户自己的均匀密度，下限 1 条
+learned   = sqrt(cell / baseline)               // sqrt 防止单条消息就触顶（168 倍）
+weight    = min(1, samples / 20)                // 线性爬升，首条消息只有 1/20 的影响
+rhythm(t) = clamp(1 + weight × (learned − 1), 0.5, 2)
+```
+
+- **冷启动严格中性**：`samples = 0`（或全部计数衰减为 0）时 `rhythm ≡ 1`，所以启用阶段 3 不会改变任何一次发送，直到用户真的被观测到。这是 sim 的 A–G / U1–U3 / C1–C3 基线在阶段 3 之后**逐字节不变**的原因。
+- **只缩放、不开窗**：`rhythm` 乘进 `timeFitness`，所以静态时窗仍然决定「此刻是否可发」；直方图只决定「已开的几个时刻里哪个更好」。
+- **单格历史仍然可辨**：基线是用户自己的均匀密度而不是「已观测格的平均值」。后者会让任何单一习惯恰好等于中性（`cell == mean`），模型学不到东西。
+- 按样本数线性爬升而不是 `s/(s+w)` 饱和曲线：后者会让一条消息就跳很远，与「从一次观测学到的东西应该很少」相反。
+- **`RHYTHM_MIN_SAMPLES = 5` 以下严格为 1。** 一条消息时，记录的那个格的 `learned` 恰好是 1、其余格降到 `1 − 1/20 = 0.95`——而默认前瞻 `margin` 也是 0.05，一个完美时窗的问候会因为用户在别的钟点写过一次而改判 `wait`，最多推迟三小时。
 
 #### 6.2.5 情绪降级为语气层
 
@@ -589,8 +605,17 @@ silenceThreshold = clamp(adaptiveBase × 2^unansweredStreak, minSilenceHours, ma
 
 #### 6.4.4 断点与忙碌守卫（阶段 3）
 
+**已实现**（`heat.ts`：`readHeat`、`ActivityWindow`；`policy-utility.ts` 的 `heatAt` 与 `user_busy`）。
+
 - **忙碌守卫**：用户在别的会话里最近 10 分钟内发了至少 2 条消息，`heat(t) = 0`。
 - **断点加成**：另一个会话的回合结束后 20 分钟内，`heat(t) = 1.2`。用户刚结束一段对话，是相对可接收的时刻。
+
+**实现细节**：
+
+- `heat = 0` 是一个**硬否决**（`{kind:'none', reason:'user_busy'}`），在算术之前判定，而不是乘进效用。否则一个足够高的候选值、或者前瞻里某个更优的时刻，都能把"用户正在别处聊天"这一事实抵消掉。它对所有意图生效，`fulfillment` 也不例外。
+- 两个窗口都只看**别的**会话：在这个会话里说话是 `recent_activity` 的职责，重复计入会让任何进行中的对话都无法跟进。
+- 忙碌优先于断点加成：同时在别处发消息**且**刚结束回合的用户，算忙碌。
+- 只有 `heat` 锚定在 `now`；前瞻里的 `rhythm` 按未来时刻取值。把 `heat` 外推到未来等于断言"用户 90 分钟后仍然在忙"，那是猜测。
 
 #### 6.4.5 用户时区
 
@@ -695,8 +720,8 @@ D2 接受的代价与对应的最小化措施：
 | `digest.debounceMinutes` | `4` | **2（已实现）** | 回合结束后的等待 |
 | `digest.historyMessages` | `12` | **2（已实现）** | 摘要输入的消息数 |
 | `digest.maxSummaryChars` | `200` | **2（已实现）** | 单条摘要的长度上限 |
-| `rhythm.enabled` | `true` | 3 | 是否启用节律模型 |
-| `rhythm.halfLifeDays` | `30` | 3 | 遗忘半衰期 |
+| `rhythm.enabled` | `true` | **3（已实现）** | 关掉即 `rhythm` 与 `heat` 都为 1，且不学习 |
+| `rhythm.halfLifeDays` | `30` | **3（已实现）** | 直方图的遗忘半衰期 |
 
 Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 分钟。两条 lane 都按契约的完整标记行 `[kairos-proactive:<id>]` 匹配，而不是裸 id。
 
@@ -735,6 +760,11 @@ Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 
 - **摘要不改写发送时机。** 摘要只写候选、开环、先验与语气；它不调用 `ctx.send`、不写发送槽、不改互惠状态（先验是它唯一影响排序的产物，且只经既有 `value` 公式生效）。
 - **`annotated` 只含 id、标签与时间。** 不含文本、不含意图；意图由内存记录在标注时交给心跳（§6.3.4）。
 - **意图配额跨重启成立。** `intentSends` 随快照落盘，否则一次重启就把每种意图的日/周上限清零。
+- **冷启动严格中性。** 没有任何节律数据、也没有跨会话活动时，`rhythm ≡ 1` 且 `heat = 1`，因此阶段 3 不改变任何一次发送（`rhythm.test.ts` 与 sim A–G/U/C 的基线钉住）。
+- **忙碌是硬否决。** `heat = 0` 在算术之前返回 `none`（`user_busy`），对所有意图生效；它不能被更高的 value、更大的 θ 余量或前瞻里更优的时刻抵消（`policy-utility.test.ts` 钉住两条路径）。
+- **`rhythm` 只缩放已开时刻。** 它乘进 `timeFitness`，从不单独开窗；静态时窗仍然决定「此刻是否可发」。
+- **外部事件不是消息。** `external-event` 只经内核总线中继，永不写入 transcript；它只能生成 `source: 'event'` 的候选，而证据门对 `digest` 候选保持原样（无证据仍丢弃）。
+- **节律只落盘计数。** 快照里存 `{counts, samples, updatedAt}`，不含任何消息文本（§6.5.2）。
 - **一次外联带一个意图。** `delivered`、`proactive:thought` 与 `proactive:delegate` 都带 `intent`（缺省即 `resume`），这是 §8.2 验收指标"80% 以上带意图与依据"的度量口径。
 
 ### 7.2 测试矩阵
@@ -753,6 +783,11 @@ Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 
 | `brief.test.ts`（**已实现**） | `resume` 模板逐字保留（`Time since last contact` / `socialNeed`）；候选简报含意图、理由、至多 2 条证据、约束与语气；缺失证据不伪造转述；长引述被截断 |
 | `phase2-wiring.test.ts`（**已实现**） | `turn-end` 才触发摘要（用户消息单独不触发）；防抖；自有外联与空 `unknown` 不触发；`digest.enabled: false` 完全不请求；合规开环落盘、伪造的被丢弃；候选带 `intent`/`candidateId` 写入结果流；证据门拒绝的候选不发；`annotated` 写盘且不含 `intent`；`negative` 写入 `mutedUntil`；阶段 1 的 v2 文件仍可加载 |
 | 快照 v2（**已实现**） | v1 迁移；写入 `lastSeenAt` 与 `reciprocity`；损坏/高版本 ⇒ 警告加全新开始；`reciprocity` 跨重启恢复。**休眠会话保留未实现**（§6.5.1）：现有 oracle 钉住的是"丢弃" |
+| `rhythm.test.ts`（**已实现**） | 冷启动严格为 1；单条消息几乎不动（线性爬升 1/20）；有习惯时相对基线大于 1、安静时刻小于 1；边界 0.5–2；半衰期衰减；按用户时区取星期；序列化/恢复；畸形直方图被拒绝 |
+| `heat.test.ts`（**已实现**） | 另一会话 10 分钟内 ≥2 条即为忙碌；单条不算；窗口外不算；跨会话累加；**从不计当前会话**；未来时间戳被忽略；断点加成 1.2 且 20 分钟后失效；忙碌优先于加成；`ActivityWindow` 的裁剪与端到端 |
+| `policy-utility.test.ts`（阶段 3 扩充） | 无数据时 `rhythm`/`heat` 都读 1；`heat = 0` 对 `resume` 与候选都是 `user_busy`；`heat = 1.2` 按倍数放大效用；`rhythm` 确实乘进时刻质量；`heat` 不进入前瞻（`lookaheadAt` 与无加成时相同） |
+| `src/hermes-bridge/main.test.ts`（阶段 3 扩充） | `external-event` 中继到总线且**不写 transcript**；缺 `kind`、空 `kind`、缺 `summary`、非数字 `at`、缺 `sessionId` 均 400 |
+| `phase2-wiring.test.ts`（阶段 3 扩充） | 事件生成 `event` 候选并按其意图发出；`score` 下忽略事件；事件候选随快照持久化且证据为空 |
 | 时区 | 非服务器时区的安静时段判定正确；空值回退服务器本地 |
 | `src/hermes-bridge/main.test.ts`（**已实现**） | `turn-end` 经 `runtime.send` 且带溯源（`origin`/`turnId`）；非法 `origin` 归一为 `unknown`；空 `assistantResponse` 仍追加；回声的 `user-message` 被丢弃；`agent-message` 仍被接受；`/health` 带 `contract` |
 | `hermes-plugin/kairos/tests/`（**已实现**） | directive 的 `pre_llm_call` 不被转发；`post_llm_call` 转 `turn-end` 且 `origin` 正确（`turn_origin`）；`turn_id` 去重；`on_session_end` 降级路径；`contract.json` 字节一致 |
@@ -783,7 +818,8 @@ Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 
 | **C1** | **1 周 1 条** | — | **`utility` + 一条到期 `followup` 候选；用户从不回复。首条 Mon 09:05（0.8 时窗内第一个 tick），意图归因 `followup`。`resume` 被 720h 的阈值完全挡住，所以这条只能来自候选** |
 | **C2** | **1 周 2 条** | — | **`utility` + `care` 与 `followup` 两个同优先级候选。排序由意图先验决定：`followup`（0.8）先发，`care`（0.5）随后。`sendIntents` 的顺序就是排序的断言** |
 | **C3** | **1 周 1 条** | — | **`utility` + 一条 `care` 候选。`care` 的 θ（0.38）低于冷启动先验（0.5），所以它能在没有任何反馈时发出第一条；若 θ 高于先验（原文的 0.7），这个意图永远发不出去，先验永远学不到** |
-
+| **R1** | **1 周 1 条** | — | **`utility` + 候选 + 学到「周一 19:00」习惯的节律直方图。同一个候选在 C1 里 09:05 就发，这里等到 19:00——§9「发送落在用户节律高段」的缩影** |
+| **R2** | **0 条** | — | **`utility` + 候选，用户整周都在另一个会话里聊天（`heat = 0`）。忙碌是硬否决，候选整周都发不出去、最终过期；去掉守卫它会像 C1 一样在 09:05 发出，所以这个 0 有意义** |
 `sim.test.ts` 里另有一条验收测试直接断言 U1 的发送数 ≤ 2 且第二条晚于第一条、U2 的每日发送数在 2 与 4 之间。每次改动决策代码都要跑。
 
 ---
@@ -911,7 +947,7 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 | **0 止血**（已完成，2026-12-01） | 门禁验证（见 §8.1）；标记与回声防护（两条 lane）；gate 记忆；审计保留行数；`timezone.user`；`npm run sim`；更正 README 的「机制 2」 | 实测：两条 lane 的回声测试通过，验证环境里修复后无 `resolved` 行；G1 从每天 947 次降到 16.6 次；`npm run sim` 的 A–G 与实现前逐分钟一致。**独立审查后修掉**：记住的 gate 失败被误归因为 `score` 且其 token 未进审计（现归因为失败的 gate 并写 `memo_failed` 行）；指纹漏 `sendsToday`；Python lane 用裸标记 id 匹配（现与 sidecar 一致，按完整标记行）；sim 的 F/G 增加 `heldEvents` 基线 |
 | **1 闭环时机**（已完成，2026-12-01） | `turn-end` 与消息溯源（契约 v3、`Message.metadata`）；三时钟（`clocks.ts`）；`utility` 与 `utility-shadow` 策略（此时只有 `resume`，`value`/`rhythm`/`heat` 为 1）；互惠状态（`reciprocity.ts`）；`policy-shadow.jsonl`；快照 v2 与 v1 迁移；抖动与前瞻；`outreach_pending` | **验收标准已达成**（`npm run sim`）：从不回复的画像 U1 在 4 周内只发 2 条，且第二条晚于第一条（间隔随退避递增）；秒回画像 U2 收敛到约 6h 间隔（每天约 3 条，2 周 37 条）。休眠会话保留推迟到阶段 2（§6.5.1）。**独立审查后修掉**：宿主回复被当作「我方之前的外发」喂进提示词（`context.ts` 现排除 `origin: 'reply'`）；`self` 模式外发未打溯源标记（现传 `origin: 'outreach'`）；`claim_turn` 的跨会话共用键（现按会话）；`turn-end` 分类读的是会被时间窗口裁剪的标记表（现独立一张只按数量裁剪的表）；`#gateState.idleMinutes` 读的是任意活动（现读用户缺席）；sidecar 未强制契约的 4000 字符上限（现裁剪） |
 | **2 意图层**（已完成，2026-12-01） | 摘要（`digest.ts`）；候选与开环（`candidates.ts`、`intent.ts`）；指令简报（`brief.ts`）；反应标注（`annotated` 行）；审计与结果流扩展；按意图的校准报告。**休眠会话保留未做**（§6.5.1） | **已达成**：`phase2-wiring.test.ts` 证明一次外联带 `intent` 与 `candidateId` 落入结果流（`resume` 是唯一的无意图外联，且它只在没有任何候选时发生，所以"带意图与依据"的口径是"非 `resume` 的占比"）；`negative` 标签写入 `mutedUntil` 并计入 `byIntent.reactions`；sim C1/C2 钉住排序与意图归因 |
-| **3 信号扩展** | 节律模型；忙碌守卫与断点加成；外部事件 | 发送时刻落在用户的节律高段；事件触发的跟进可端到端演示 |
+| **3 信号扩展**（已完成，2026-12-01） | 节律模型（`rhythm.ts`）；忙碌守卫与断点加成（`heat.ts`）；外部事件（契约 v4 `external-event` → 内核 `external:event` → `event` 候选） | **已达成**：sim R1 把发送从 09:05 移到用户习惯的 19:00（`npm run sim`），R2 证明忙碌守卫是零发送；`src/hermes-bridge/main.test.ts` 与 `phase2-wiring.test.ts` 端到端证明事件不写 transcript、只生成 `event` 候选。**独立审查后修掉**：`#handleExternalEvent` 用事件自身的 `at` 裁剪**全局**候选存储（一个未来时间的日历事件会删掉别的会话的候选；现夹到 `now` 并用 `now` 裁剪）；一条消息就能改变发送时刻（`weight` 降到 0.95 恰好等于 `margin`；现加 `RHYTHM_MIN_SAMPLES = 5` 门）；`score` 下也写直方图（现按策略门控，默认部署不新增落盘）；`heat` 的 `break` 依赖有序输入（现为 `continue`）；学习侧接线零覆盖（现由真实时钟的插件级测试钉住） |
 | **4 校准与切换** | 影子模式对比；意图先验；把默认策略切到 `utility` | 影子数据证明 `utility` 在回应率与打扰度上不劣于 `score` |
 
 阶段 0 可以独立上线：它不改变任何发送决策逻辑。阶段 1 的新行为只在显式选择 `decision.policy: "utility"`（或 `"utility-shadow"`）时生效，默认的 `score` 逐字节不变。
@@ -941,7 +977,7 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 | 发送落在时窗首分钟的比例 | **U2 首发 Tue 09:10，后续 07:00/13:1x/19:2x**，抖动生效 | 低于 20% | 1 |
 | 带意图与依据的外联占比 | 0%（阶段 1 只有 `resume`，无候选） | ≥ 80% | 2 |
 | 负反馈后 7 天内的外联数 | 无检测（`negative` 仍无自动来源） | 0 | 2 |
-| 发送落在用户节律前 20% 时段的比例 | 无模型 | ≥ 60% | 3 |
+| 发送落在用户节律前 20% 时段的比例 | **R1：学到 19:00 习惯后发送从 09:05 移到 19:00** | ≥ 60% | 3 |
 | 每段对话的摘要调用 | 不适用 | ≤ 1 | 2 |
 | 每 tick 决策类 LLM 调用 | 否决 0 次，≤1 次裁决；`utility` 下 `wait`/`none` 也是 0 | 不变 | 全部 |
 
@@ -963,7 +999,10 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 2. **hermes 侧的硬否决。** 能否让 agent 在发现外联已不合时宜时可靠地什么都不发，需要确认 hermes 是否有抑制出站消息的途径。在此之前指令简报里不写"不合时宜则保持沉默"，因为 agent 无法真正做到。
 3. **休眠会话的外联。** sidecar 重启后，尚未被 hermes 重建的会话不会被评估。本文只保证它们的候选不丢失（阶段 2 才落盘）；是否以及如何主动联系它们留待后续。**该问题目前还卡在 oracle 上**：`plugin.test.ts` 钉住"运行时移除的会话必须被丢弃"，休眠保留（§6.5.1）要先修改这条 oracle，而那违背"oracle 不动"的约束。
 4. **用户显式控制。** 是否提供一个 hermes 命令（例如暂停主动消息、手工标注 `negative`）。`negative` 的手工标注类别在现有设计中是保留的，本设计只补上了自动来源。
-5. **外部事件的入口。** 阶段 3 的 `external-event` 如何到达插件（复用插件的回调监听端口，还是新增 hook）尚未设计。
+5. ~~**外部事件的入口。**~~ **已由阶段 3 设计并实现**：复用 sidecar 已有的 `POST /events`，新增契约 v4 的 `external-event`
+   （`{sessionId, kind, summary, at?}`）。bridge 只做校验与中继——在内核总线上发 `external:event`，**不写 transcript**——
+   事件的业务含义完全属于插件策略（`decision.intents.event`）。仍未设计的是**事件源本身**：谁来决定「日历条目开始」算不算一个事件、
+   以及需要哪些 `kind`。目前 `kind` 只是自由字符串，插件不解释它。
 6. **`ts` 字段生效。** 原列为阶段 0。事件到达与发生的偏差只有秒级，而生效需要扩展内核的 `appendMessage` 签名，收益不匹配，降为可选。
 7. **回声窗口与"慢回合"。** 两条 lane 的窗口（120s / 10 分钟）覆盖的是正常调度。若宿主休眠或一个回合跑了十分钟以上，注入的回声会落在两个窗口之外，被当作真实用户消息（情绪重置、`engaged`）。标记本身不可猜且每会话有上限，因此把窗口放长到"直到下一条真实用户消息"几乎没有代价——留待与"人工标注"一起做，因为它同时改变假阳性面（用户在自己转录里引用标记行会被丢弃）。
 

@@ -24,6 +24,8 @@ import {
   EmotionStore,
 } from '../builtins/proactive-chat/emotion.js';
 import { Heartbeat } from '../builtins/proactive-chat/heartbeat.js';
+import { ActivityWindow } from '../builtins/proactive-chat/heat.js';
+import { initialRhythm, RhythmStore, RHYTHM_CELLS } from '../builtins/proactive-chat/rhythm.js';
 import { CandidateStore, IntentSendLog } from '../builtins/proactive-chat/candidates.js';
 import { IntentPriorStore, candidateWindow } from '../builtins/proactive-chat/intent.js';
 import { DelayedQueue } from '../builtins/proactive-chat/delayed-queue.js';
@@ -83,6 +85,18 @@ export interface SimOptions {
    * model.
    */
   candidateScript?: SimCandidateScript;
+  /**
+   * Phase 3: seed the rhythm histogram before the run so a scenario can pin where
+   * a send lands relative to the user's own habit. Absent means a cold-start
+   * histogram, whose multiplier is exactly 1.
+   */
+  rhythmSeed?: { weekday: number; hour: number; count: number }[];
+  /**
+   * Phase 3: scripted activity in *other* sessions. `busy` writes two user
+   * messages (the busy guard), `boundary` finishes a turn (the bonus). Exists so
+   * the heat wiring can be pinned without driving a second session.
+   */
+  otherActivity?: SimOtherActivity[];
   /** Extra raw config slice, merged over the scenario's defaults. */
   configOverrides?: Record<string, unknown>;
 }
@@ -107,6 +121,13 @@ export type SimCandidateScript = readonly ScriptedCandidate[];
 
 /** A reaction label the scripted digest attaches to a resolution, in order. */
 export type SimReactionScript = readonly ('positive' | 'neutral' | 'dismissive' | 'negative')[];
+
+/** One scripted observation in another session (phase 3 heat). */
+export interface SimOtherActivity {
+  /** Offset from the scenario start, in minutes. */
+  atMinutes: number;
+  kind: 'busy' | 'boundary';
+}
 
 /** What a simulation produced. */
 export interface SimResult {
@@ -325,6 +346,22 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
   /** The intent of the delivery just recorded, read by the send hook above. */
   let lastDeliveredIntent: string = 'resume';
 
+  // Phase 3: the learned histogram and the cross-session activity window. The
+  // seed builds a settled habit in one cell so a scenario can ask "does the send
+  // land in the cell the user actually writes in?" rather than at a window edge.
+  const rhythmStore = new RhythmStore();
+  if (options.rhythmSeed !== undefined) {
+    const counts = [...initialRhythm(startAt).counts];
+    let total = 0;
+    for (const seed of options.rhythmSeed) {
+      const cell = (seed.weekday * 24 + seed.hour) % RHYTHM_CELLS;
+      counts[cell] = (counts[cell] ?? 0) + seed.count;
+      total += seed.count;
+    }
+    rhythmStore.restore(session.id, { counts, samples: total, updatedAt: startAt });
+  }
+  const activity = new ActivityWindow();
+
   const heartbeat = new Heartbeat({
     config,
     now: () => now,
@@ -351,6 +388,32 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
     reciprocity: {
       get: (sessionId) => reciprocity.get(sessionId),
       set: (sessionId, state) => reciprocity.set(sessionId, state),
+    },
+    // Phase 3: rhythm and heat. Both read through the same stores the plugin
+    // feeds, so the sim sees exactly what production would.
+    rhythm: {
+      get: (sessionId, atMs, halfLifeDays) => rhythmStore.get(sessionId, atMs, halfLifeDays),
+      record: (sessionId, at, halfLifeDays, timeZone) =>
+        rhythmStore.record(sessionId, at, halfLifeDays, timeZone),
+    },
+    activity: {
+      snapshot: (atMs) => {
+        // The scripted "other session" is a live stream, not a fixed list: heat
+        // reads the *recent* window, so the entries have to be generated relative
+        // to the tick's clock rather than seeded once at the start.
+        for (const entry of options.otherActivity ?? []) {
+          const at = startAt + entry.atMinutes * MINUTE;
+          if (at > atMs) break;
+          if (atMs - at > 10 * MINUTE) continue;
+          if (entry.kind === 'busy') {
+            activity.noteUserMessage('other', at - MINUTE);
+            activity.noteUserMessage('other', at);
+          } else {
+            activity.noteTurnEnd('other', at);
+          }
+        }
+        return activity.snapshot(atMs);
+      },
     },
     // Phase 2: the candidate store, its priors and the per-intent send log. The
     // scripted digest `proposeDue`s candidates before each tick below.
@@ -667,6 +730,85 @@ export const SIM_SCENARIOS: readonly SimScenario[] = [
     // (as the design doc's 0.7 did) the intent would be dead forever — its prior
     // only moves on a *send* of that intent.
     expected: { sends: 1, firstSend: 'Mon 09:05', candidateSends: 1, sendIntents: ['care'] },
+  },
+  // Phase 3: the moment-quality extension. Both scenarios put the candidate layer
+  // under a learned (or scripted) picture of the user's own habits.
+  {
+    id: 'R1',
+    description: 'utility + a candidate, with the rhythm histogram teaching a 19:00 habit; 1 week',
+    startAt: monday(9),
+    options: {
+      days: WEEK,
+      intervalMs: 5 * MINUTE,
+      deliveryMode: 'delegate',
+      policy: 'utility',
+      candidateScript: [
+        {
+          intent: 'followup',
+          reason: 'They promised a draft.',
+          createdAfterMinutes: 0,
+          notBeforeMinutes: 0,
+          expireMinutes: 48 * 60,
+          priority: 1,
+        },
+      ],
+      // 60 messages at Monday 19:00 and 20:00: a settled evening habit.
+      rhythmSeed: [
+        { weekday: 1, hour: 19, count: 60 },
+        { weekday: 1, hour: 20, count: 60 },
+      ],
+      configOverrides: {
+        decision: {
+          reciprocity: { baseSilenceHours: 720, minSilenceHours: 720, maxSilenceHours: 720 },
+        },
+      },
+    },
+    // Without the seed the same scenario sends at 09:05 (C1, the first 0.8
+    // window). With it the send waits for the evening cells the user actually
+    // writes in — the acceptance criterion of §9 in miniature.
+    expected: { sends: 1, firstSend: 'Mon 19:00', candidateSends: 1, sendIntents: ['followup'] },
+  },
+  {
+    id: 'R2',
+    description: 'utility + a candidate, but the user is busy in another session all week; 1 week',
+    startAt: monday(9),
+    options: {
+      days: WEEK,
+      intervalMs: 5 * MINUTE,
+      deliveryMode: 'delegate',
+      policy: 'utility',
+      candidateScript: [
+        {
+          intent: 'followup',
+          reason: 'They promised a draft.',
+          createdAfterMinutes: 0,
+          notBeforeMinutes: 0,
+          expireMinutes: 48 * 60,
+          priority: 1,
+        },
+      ],
+      // Two user messages every 5 minutes for the whole week in a *second*
+      // session: the user is permanently mid-conversation somewhere else, so
+      // `heat = 0` at every tick. A narrow evening-only window would not
+      // distinguish "the guard works" from "the send just happened to be early".
+      otherActivity: (() => {
+        const entries: SimOtherActivity[] = [];
+        for (let minute = 0; minute <= 7 * 24 * 60; minute += 5) {
+          entries.push({ atMinutes: minute, kind: 'busy' });
+        }
+        return entries;
+      })(),
+      configOverrides: {
+        decision: {
+          reciprocity: { baseSilenceHours: 720, minSilenceHours: 720, maxSilenceHours: 720 },
+        },
+      },
+    },
+    // The busy guard is a hard silence, so with the user permanently busy
+    // elsewhere nothing is sent at all in the week — the candidate simply expires
+    // unspent. Without the guard this scenario sends at 09:05 like C1, which is
+    // what makes the zero meaningful.
+    expected: { sends: 0 },
   },
 ];
 

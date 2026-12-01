@@ -25,6 +25,12 @@ export interface KernelEvents extends EventMap {
   'message:outbound': { sessionId: string; content: string; timestamp: number };
   /** Emitted when plugin initialization fails. */
   'plugin:error': { plugin: string; error: unknown };
+  /**
+   * An external event arrived for a session (contract v4 `external-event`).
+   * The kernel only relays it: what an event *means* is plugin policy, and a
+   * plugin that ignores it is unaffected.
+   */
+  'external:event': { sessionId: string; kind: string; summary: string; at: number };
 }
 
 /** Minimal runtime configuration surface required by the kernel. */

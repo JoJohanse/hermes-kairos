@@ -179,6 +179,21 @@ export interface ProactiveIntentRuleConfig {
 export type ProactiveIntentConfig = Record<OutreachIntent, ProactiveIntentRuleConfig>;
 
 /**
+ * Rhythm and cross-session heat (design doc §6.2.4, §6.4.4).
+ *
+ * `enabled` governs the learned histogram only; the busy guard and boundary
+ * bonus are part of the same phase but live under `enabled` too, because a
+ * deployment that wants phase-1 behaviour back must be able to turn the whole
+ * moment-quality extension off with one switch.
+ */
+export interface ProactiveRhythmConfig {
+  /** When false, `rhythm` and `heat` are both 1 and nothing is learned. */
+  enabled: boolean;
+  /** Half-life of the 168-cell histogram, in days. */
+  halfLifeDays: number;
+}
+
+/**
  * Conversation-digest configuration (design doc §6.2.3).
  *
  * The digest is the phase-2 content signal: one LLM call per finished
@@ -234,8 +249,17 @@ export interface OutreachCandidate {
   intent: Exclude<OutreachIntent, 'resume'>;
   /** Why reaching out now makes sense; ≤ `digest.maxSummaryChars`. */
   reason: string;
-  /** Transcript message ids (never text) that ground the reason. */
+  /**
+   * Transcript message ids (never text) that ground the reason.
+   *
+   * Empty is legal for exactly one kind of candidate — an `event` raised by an
+   * external event (contract v4), whose grounding is the event itself rather than
+   * a transcript line. `source: 'event'` marks it; a digest candidate with no
+   * evidence is still dropped by `parseDigest`, so the evidence gate is intact.
+   */
   evidence: string[];
+  /** Where the proposal came from. Absent means the digest. */
+  source?: 'digest' | 'event';
   createdAt: number;
   notBefore: number;
   expireAt: number;
@@ -384,6 +408,7 @@ export interface ProactiveChatResolvedConfig {
   outcomes: ProactiveOutcomesConfig;
   timezone: ProactiveTimezoneConfig;
   digest: ProactiveDigestConfig;
+  rhythm: ProactiveRhythmConfig;
 }
 
 /** Payload for the `proactive:thought` event (emitted when a thought is sent). */
@@ -548,6 +573,11 @@ export interface ProactivePersistedSession {
   lastOutreachAt?: number;
   /** Learned per-intent response priors (design doc §6.3.5). */
   intentPriors?: Record<string, number>;
+  /**
+   * The 168-cell rhythm histogram (design doc §6.2.4). PRIVACY: counts only —
+   * never the messages they were counted from.
+   */
+  rhythm?: { counts: number[]; samples: number; updatedAt: number };
   /**
    * Intent-tagged send timestamps inside the trailing week, backing the hard
    * per-intent quotas. Without them a restart would silently reset every quota.

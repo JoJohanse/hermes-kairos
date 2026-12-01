@@ -27,6 +27,7 @@ import { DEFAULT_INTENTS, OUTREACH_INTENTS } from './intent.js';
 import { DEFAULT_PERSONA_SYSTEM_PROMPT } from './prompts.js';
 import type {
   ProactiveChatResolvedConfig,
+  ProactiveRhythmConfig,
   ProactiveDeliveryMode,
   ProactiveDigestConfig,
   ProactiveGateMode,
@@ -83,6 +84,12 @@ export const DEFAULT_RECIPROCITY: ProactiveReciprocityConfig = {
   negativeCooldownDays: 7,
 };
 
+/** Default rhythm/heat slice (design doc §6.2.4, §6.4.4). */
+export const DEFAULT_RHYTHM: ProactiveRhythmConfig = {
+  enabled: true,
+  halfLifeDays: 30,
+};
+
 /** Default conversation-digest slice (design doc §6.2.3). */
 export const DEFAULT_DIGEST: ProactiveDigestConfig = {
   enabled: true,
@@ -131,6 +138,7 @@ export const DEFAULT_PROACTIVE_CHAT: ProactiveChatConfig = {
   outcomes: { engagementWindowHours: 24 },
   timezone: { user: '' },
   digest: { ...DEFAULT_DIGEST },
+  rhythm: { ...DEFAULT_RHYTHM },
   // Deprecated placeholders retained so direct construction stays back-compatible.
   // The kernel only ever hands resolveProactiveChatConfig the raw user slice, so
   // these can never masquerade as user-provided values at resolve time.
@@ -392,6 +400,28 @@ function intentsFrom(
     out[intent] = intentRuleFrom(intent, asObject(entry), defaults, warn);
   }
   return out;
+}
+
+/** Resolve the rhythm/heat slice. */
+function rhythmFrom(
+  raw: unknown,
+  defaults: ProactiveRhythmConfig,
+  warn: ConfigWarnHandler,
+): ProactiveRhythmConfig {
+  if (raw !== undefined && !isPlainObject(raw)) {
+    warn({ field: 'rhythm', value: raw, reason: 'expected an object; using defaults' });
+  }
+  const source = asObject(raw);
+  const enabled = booleanFrom(source, 'enabled', defaults.enabled);
+  if (source['enabled'] !== undefined && typeof source['enabled'] !== 'boolean') {
+    warn({ field: 'rhythm.enabled', value: source['enabled'], reason: 'expected a boolean; using default' });
+  }
+  const halfLifeDays = numberField(source, 'halfLifeDays', defaults.halfLifeDays, warn, 'rhythm.halfLifeDays');
+  warnIf(warn, 'rhythm.halfLifeDays', halfLifeDays, halfLifeDays <= 0, 'must be greater than zero; using default');
+  return {
+    enabled,
+    halfLifeDays: halfLifeDays > 0 ? halfLifeDays : defaults.halfLifeDays,
+  };
 }
 
 /** Resolve the digest slice. */
@@ -766,6 +796,7 @@ export function resolveProactiveChatConfig(
   const intents = intentsFrom(decision['intents'], defaults.decision.intents, warn);
   intents.resume.threshold = sendThreshold;
   const digest = digestFrom(root['digest'], defaults.digest, warn);
+  const rhythm = rhythmFrom(root['rhythm'], defaults.rhythm, warn);
 
   // Semantic checks: values may still be honored, but warn loudly.
   warnIf(
@@ -954,5 +985,6 @@ export function resolveProactiveChatConfig(
     outcomes: { engagementWindowHours },
     timezone: { user: userTimeZone },
     digest,
+    rhythm,
   };
 }
