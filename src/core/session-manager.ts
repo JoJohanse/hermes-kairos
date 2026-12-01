@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Message, MessageRole, Session } from './types.js';
+import type { Message, MessageMetadata, MessageRole, Session } from './types.js';
 
 /**
  * Minimal publish surface the session store needs. Structurally satisfied by the
@@ -73,9 +73,19 @@ export class SessionManager {
 
   /**
    * Append a message to a session, refreshing `lastActivityAt`.
+   *
+   * `metadata` carries optional provenance (which kind of turn produced an agent
+   * message). It is copied onto the stored message only when supplied, so callers
+   * that pass nothing produce exactly the message they produced before.
+   *
    * @throws If the session does not exist.
    */
-  appendMessage(sessionId: string, role: MessageRole, content: string): Message {
+  appendMessage(
+    sessionId: string,
+    role: MessageRole,
+    content: string,
+    metadata?: MessageMetadata,
+  ): Message {
     const session = this.#sessions.get(sessionId);
     if (!session) {
       throw new Error(`SessionManager: unknown session "${sessionId}"`);
@@ -87,6 +97,7 @@ export class SessionManager {
       role,
       content,
       timestamp,
+      ...(metadata === undefined ? {} : { metadata: { ...metadata } }),
     };
     session.messages.push(message);
     session.lastActivityAt = timestamp;

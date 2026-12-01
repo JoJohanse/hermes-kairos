@@ -29,6 +29,13 @@ what to say.
 | Delivery modes (`self` / `delegate`, `proactive:delegate`) | done |
 | Gate modes (`score` / `jev` / `llm`) | done |
 | Gate memory (a verdict is reused while the state is unchanged) | done |
+| Sending policies (`score` / `utility-shadow` / `utility`) | done (phase 1: `utility` only has `resume`) |
+| Three conversation clocks (`clocks.ts`) | done |
+| Reciprocity + adaptive silence threshold (`reciprocity.ts`) | done |
+| Utility policy with lookahead and jitter (`policy-utility.ts`) | done |
+| Shadow stream (`policy-shadow.jsonl`) | done |
+| Snapshot v2 + v1 migration | done (dormant-session retention deferred) |
+| Message provenance (`Message.metadata`, bridge `turn-end`) | done |
 | Outcome feedback stream (`jev-outcomes.jsonl`) | done |
 | Calibration report (`npm run report`) | done |
 | Baseline simulation (`npm run sim`) | done |
@@ -52,8 +59,10 @@ Every tick (`config.proactiveChat.heartbeat.intervalMs`, default `60_000`):
       - **hourly cap** (`decision.maxPerHour`, 2) and
         **daily cap** (`decision.maxPerDay`, 8) per session.
       On veto → emit `proactive:skipped` and continue. Vetoed ticks never spend
-      an LLM call: the optional emotion assessment and thought generation both
-      run only after the guardrails pass.
+      an LLM call: the guardrails run **before** the optional emotion assessment
+      and thought generation, in `score` and in `utility` alike (the `utility`
+      branch measures *recent activity* from the user-side clock instead — see
+      the policy section — but its veto is checked at the same point).
    3. If `emotion.useLlmAssessment` is on, run **one** assessment call and merge
       it as `evolved*0.4 + llm*0.6`.
    4. Run the deterministic gate (`decide`), then re-score queued stubs
@@ -71,6 +80,21 @@ Every tick (`config.proactiveChat.heartbeat.intervalMs`, default `60_000`):
 Steps 6–7 describe the default `delivery.mode: "self"`. In `delegate` mode the
 plugin stops at the decision and emits `proactive:delegate` instead (see
 [Delivery modes](#delivery-modes)).
+
+### Sending policies
+
+`decision.policy` selects which engine owns "should we send now?":
+
+| Policy | Behavior |
+| --- | --- |
+| `score` (default) | The arithmetic score and its HOLD band, exactly as documented below. Byte-identical to the pre-policy plugin; the utility modules are never entered. |
+| `utility-shadow` | A dry run of the utility policy: it evaluates, appends what it *would* have sent to `policy-shadow.jsonl` — together with what `score`'s arithmetic would have decided at the same moment — then stops. **It delivers nothing at all** — no send, no send slot, no LLM call, and the `score` tick does not run. Use it to observe what `utility` would do; it is not "production with logging". |
+| `utility` | The utility policy decides. The HOLD band and `DelayedQueue` are not used; `wait` is a decision the next tick re-evaluates. Phase 1's only intent is `resume`. |
+
+`score` is unchanged by any of this: the utility branch is only entered when
+`policy !== 'score'` (`policy-wiring.test.ts` pins that a default-config plugin
+still behaves as before). `utility-shadow` is likewise a *replacement* of the
+tick's outcome, not an extra pass beside `score`.
 
 ### Score
 
@@ -161,8 +185,9 @@ Monday 09:00 conversation. With no ladder reset (scenario A) the plugin sends
 host marking each turn (scenario B) it sends 14, one at 18:00 and one at 07:00
 each day — and the week is identical whether the user ignores every message or
 answers each one within ten minutes (scenarios F and G). Nothing in this score
-notices what the user does; `docs/proactive-optimization-design.md` describes
-the planned fix.
+notices what the user does; that is what the `utility` policy above exists to
+change (opt in with `decision.policy`; see
+`docs/proactive-optimization-design.md`).
 
 ### HOLD stubs
 
@@ -174,6 +199,80 @@ dropped if the model returns `SKIP` or errors). Stubs expire after
 `delayedQueue.maxAgeHours` (4), the queue holds at most
 `delayedQueue.maxSize` (10) per session, and while it is non-empty no new
 generation happens.
+
+### The `utility` policy (phase 1)
+
+`score` answers "is the number big enough?"; `utility` answers "is *now* the
+best moment I can see?". Waiting becomes a first-class answer, which is what
+stops every outreach from landing on the first minute of a time window. It
+lives in `policy-utility.ts` (`evaluateUtility`) and is pure — every clock,
+count and state arrives as a parameter.
+
+```
+send  ⟺  eligible(now) ∧ U(now) ≥ θ ∧ U(now) ≥ max(U(τ) for τ in (now, now+H]) − margin
+U(t)  =  value × timeFitness(t) × rhythm(t) × heat(t) × sendBudget(t)
+```
+
+Phase-1 simplifications: the only intent is `resume`, so `value = 1` and θ is
+`decision.sendThreshold`; `rhythm` and `heat` are not modelled and stay `1`.
+`sendBudget` is `max(0.1, 1 − sentThisHour / maxPerHour)`. Phase 2 adds ranked
+candidates, where `value = priority × intentPrior × freshness`.
+
+**Three clocks** (`clocks.ts`). The policy never reads `session.lastActivityAt`:
+
+| Clock | Source | Meaning |
+| --- | --- | --- |
+| `lastUserMessageAt` | last `role === 'user'` message | user absence; drives the silence threshold |
+| `lastAgentReplyAt` | last agent message whose `metadata.origin !== 'outreach'` (no provenance counts as a reply) | turn end; drives the post-reply grace |
+| `lastOutreachAt` | the send log (not the transcript) | fatigue; drives cooldown, caps and back-off |
+
+`recent_activity` is measured from `max(lastUserMessageAt, lastAgentReplyAt)`
+(`userSideActivityAt`) — an outreach is not user-side activity. Waiting after
+our own message is cooldown's job; counting the outreach here is what keeps
+`score` quiet after every send. `userAbsenceMs` measures from the user message
+only (and is `Infinity` if the user never spoke).
+
+**Reciprocity** (`reciprocity.ts`) is the only driver of the adaptive threshold,
+and the outcome stream is its only source of truth: the plugin folds a
+resolution in (`applyResolution`) exactly where it writes the `resolved` line,
+so every threshold change has a line in `jev-outcomes.jsonl` behind it. A user
+message calls `applyUserPresence`, which clears the streak but leaves the
+average alone (one reply says "still here", not "always answers").
+
+```
+factor           = clamp(2 × (1 − engageEwma), 0.25, 2)      // prior 0.5 ⇒ 1.0
+silenceThreshold = clamp(baseSilenceHours × factor × 2^unansweredStreak,
+                         minSilenceHours, maxSilenceHours)    // 24 × [0.25,2] × 2^streak, clamped 4…168h
+```
+
+An `engaged` outcome teaches a latency-weighted target (`1 − latency/window`,
+so a minute ≈ 1 and the window edge ≈ 0); `ignored` teaches 0 and extends the
+streak; `negative` (still a reserved class with no automatic source) also sets
+`mutedUntil`.
+
+**Lookahead** compares the current moment with every 15-minute step up to
+`decision.utility.lookaheadMinutes` (180). If a future moment is better by more
+than `margin` (0.05), the policy returns `wait` instead of sending.
+
+**Jitter** (`jitterMs`) adds a deterministic `[0, jitterMinutes]` delay (20 by
+default) to the earliest eligible moment, seeded by the session id and the UTC
+day, so tests reproduce it and no session starts at a window edge.
+
+**`outreach_pending`.** While the outcome stream still has an unresolved
+delivery for the session, `resume` returns `{kind: 'none', reason:
+'outreach_pending'}`. This is the hard precondition behind "at most
+`maxUnanswered` greetings per silence episode": without it, `resume` fires again
+before the previous outreach is resolved (`npm run sim` U1 sent 9 in 4 weeks
+instead of 2). The signal comes from `OutcomeTracker.hasPending`.
+
+**No HOLD band.** `wait` and `none` both cost zero LLM calls and leave no stub;
+the next tick re-evaluates. The gate still runs (at most once, through its
+memory) but can only *refuse* a send the arithmetic already chose — `initiate`
+is what it needs to agree.
+
+Simulation: `npm run sim` scenario U1 (a user who never answers) sends 2 in 4
+weeks; U2 (a user who answers 5 minutes after every outreach) converges to the
+~6h floor — 37 sends in 2 weeks, about three a day.
 
 ### Delivery modes
 
@@ -388,17 +487,19 @@ would feed its own outreach back into its model of the user's absence).
 plugin's entire per-session state to `<storage.dataDir>/proactive-chat.json`
 via the kernel `JsonStore` (default `dataDir` `.hermes-data`).
 
-Snapshot shape:
+Snapshot shape (version 2):
 
 ```jsonc
 {
-  "version": 1,
+  "version": 2,
   "savedAt": 1700000000000,
   "sessions": {
     "<sessionId>": {
       "emotion": { "valence": 0.6, "arousal": 0.4, "socialNeed": 0.9 },
       "sends": [1700000000000],          // proactive send timestamps
-      "queue": [ /* HeldStub[] */ ]
+      "queue": [ /* HeldStub[] */ ],     // only the score policy fills this
+      "reciprocity": { "engageEwma": 0.5, "unansweredStreak": 0, "resolvedCount": 0, "mutedUntil": null },
+      "lastSeenAt": 1700000000000
     }
   }
 }
@@ -406,13 +507,25 @@ Snapshot shape:
 
 Semantics:
 
-- **What is restored**: every session's emotion, held HOLD stubs and send
-  timestamps. Emotions are **evolved forward** by the wall-clock gap
-  (`now - savedAt`), so time spent down still counts.
+- **What is restored**: every session's emotion, held HOLD stubs, send
+  timestamps and reciprocity state. Emotions are **evolved forward** by the
+  wall-clock gap (`now - savedAt`), so time spent down still counts.
+- **v1 migration**: a `version: 1` file is read as v2. `emotion`, `sends` and
+  `queue` carry over untouched and `reciprocity` starts at the cold-start state.
+  (`lastSeenAt` is written on the next save; the restore path does not stamp it —
+  nothing reads it yet.) A version above 2 or a malformed envelope is ignored
+  (fresh start + warning).
+- **Dormant-session retention is deferred.** The design doc's §6.5.1 rule
+  (keep a restored-but-not-yet-recreated session for up to 7 days) is not
+  implemented: `plugin.test.ts` — the untouched wiring oracle — pins that a
+  session not live at save time is dropped. `lastSeenAt` is still written (for
+  the migration path and phase 2) and `DORMANT_SESSION_TTL_HOURS` exists but is
+  not used for retention.
 - **What is pruned on restore**: send timestamps older than 24h, stubs older
   than `delayedQueue.maxAgeHours`, and queues beyond `delayedQueue.maxSize`
-  (highest-scoring stubs kept). A version mismatch or malformed envelope is
-  ignored (fresh start + warning).
+  (highest-scoring stubs kept). A session is written only when it carries
+  signal: non-default emotion, a send, a held stub, or non-cold-start
+  reciprocity.
 - **Corruption/missing file**: `JsonStore.read` logs a `console.warn` and
   returns nothing; the plugin simply starts fresh. Storage failures never crash
   the heartbeat.
@@ -449,6 +562,18 @@ to restore.
 
 `stimuli` is the list of transcript message ids fed to the model (provenance).
 
+The `utility-shadow` policy additionally appends `{type: 'would-send', at,
+sessionId, intent, utility, threshold, actualOutcome}` to
+`<storage.dataDir>/policy-shadow.jsonl` (ids and numbers only, never text; 512
+KiB rotates to the last 2000 lines). `actualOutcome` is what the `score`
+arithmetic would have banded at that same moment (`decide` is pure and spends
+nothing), so one file answers "would the two policies have disagreed here?". It
+is deliberately its own stream, not a row in `jev-audit.jsonl`: a shadow row is
+neither a judgment nor a send, and keeping them apart lets a comparison run be
+read without re-teaching every consumer to filter. Only the ticks where
+`utility` wanted to send are recorded — logging every quiet tick would bury the
+question.
+
 ## Configuration
 
 ```jsonc
@@ -465,7 +590,17 @@ to restore.
         "cooldownMinutes": 30,
         "noSendAfterActivityMinutes": 5,
         "quietHours": { "start": "23:30", "end": "07:00" },
-        "gate": { "mode": "score", "jevThreshold": 0.6, "minIntervalMinutes": 15 }
+        "gate": { "mode": "score", "jevThreshold": 0.6, "minIntervalMinutes": 15 },
+        "policy": "score",
+        "reciprocity": {
+          "baseSilenceHours": 24,
+          "minSilenceHours": 4,
+          "maxSilenceHours": 168,
+          "maxUnanswered": 2,
+          "ewmaAlpha": 0.3,
+          "negativeCooldownDays": 7
+        },
+        "utility": { "lookaheadMinutes": 180, "margin": 0.05, "jitterMinutes": 20 }
       },
       "emotion": {
         "decayRatePerHour": 0.1,
@@ -497,6 +632,25 @@ the deprecated placeholders (`checkIntervalMs`, `idleThresholdMs`,
 are replaced by defaults and reported through an optional `onWarn` callback
 (defaults to `console.warn` with a `[config]` prefix).
 
+Fields added for the `utility` policy:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `decision.policy` | `"score"` | `score` / `utility-shadow` / `utility` |
+| `decision.reciprocity.baseSilenceHours` | `24` | threshold at the neutral prior (`engageEwma 0.5`) |
+| `decision.reciprocity.minSilenceHours` | `4` | lower clamp |
+| `decision.reciprocity.maxSilenceHours` | `168` | upper clamp |
+| `decision.reciprocity.maxUnanswered` | `2` | consecutive unanswered deliveries at which `resume` stops |
+| `decision.reciprocity.ewmaAlpha` | `0.3` | EWMA step, must be in `(0, 1]` |
+| `decision.reciprocity.negativeCooldownDays` | `7` | mute after a `negative` label (`0` disables) |
+| `decision.utility.lookaheadMinutes` | `180` | how far ahead moment quality is compared |
+| `decision.utility.margin` | `0.05` | how much better a future moment must be to wait, in `[0, 1]` |
+| `decision.utility.jitterMinutes` | `20` | upper bound of the deterministic per-day delay |
+
+Invalid values warn and fall back to the default; a `minSilenceHours >
+baseSilenceHours > maxSilenceHours` ordering is a warning only (the clamps
+still apply at use time).
+
 ## Module layout
 
 | File | Responsibility |
@@ -506,27 +660,36 @@ are replaced by defaults and reported through an optional `onWarn` callback
 | `config.ts` | `DEFAULT_PROACTIVE_CHAT` + `resolveProactiveChatConfig`: the plugin owns its config slice |
 | `emotion.ts` | Emotion maths + in-memory store (incl. user-message coupling, pure) |
 | `decision.ts` | Guardrails + scoring + banding (pure); the zoned clock helpers |
+| `clocks.ts` | The three conversation clocks for the `utility` policy (pure) |
+| `reciprocity.ts` | Reciprocity state, adaptive silence threshold, back-off and mute (pure) + in-memory store |
+| `policy-utility.ts` | The `utility` policy: eligibility, lookahead, jitter, `UtilityDecision` (pure) |
+| `policy-shadow.ts` | `utility-shadow` would-send stream (`policy-shadow.jsonl`, rotating) |
 | `gate-memo.ts` | Per-session memory of the last gate judgment: state fingerprint, interval, reused verdict (pure) |
 | `delegate.ts` | Delegate-mode directive template (pure) |
 | `delayed-queue.ts` | Per-session HOLD stub queue with re-score/expiry/eviction/restore |
 | `jev-audit.ts` | Append-only JSONL audit log for gate judgments (rotating) |
-| `jsonl-log.ts` | Shared append/rotate/read JSONL primitive used by the audit + outcome streams |
+| `jsonl-log.ts` | Shared append/rotate/read JSONL primitive used by the audit + outcome + shadow streams |
 | `outcomes.ts` | Append-only delivery/outcome feedback stream + engagement tracker |
 | `calibration.ts` | Pure ECE/Brier/reliability join of audit and outcome lines |
 | `context.ts` | `ContextBundle` builder from `SessionManager` |
 | `thought-engine.ts` | Prompt construction, `SKIP` parsing, candidate creation |
-| `heartbeat.ts` | One session tick: vetoes → assessment → decision → gate (through its memory) → hold/promote/deliver |
+| `heartbeat.ts` | One session tick: vetoes → assessment → decision → gate (through its memory) → hold/promote/deliver; plus the `#tickUtility` branch |
 | `index.ts` | `ProactiveChatPlugin`: lifecycle, config resolution, message coupling, scheduler + reentrancy guard, persistence, wiring |
 
-Deterministic modules (`decision`, `emotion`, `delayed-queue`, `gate-memo`) never import
-runtime singletons — all state and clocks are passed in.
+Deterministic modules (`decision`, `emotion`, `delayed-queue`, `gate-memo`,
+`clocks`, `reciprocity`, `policy-utility`) never import runtime singletons —
+all state and clocks are passed in.
 
 ## Wiring notes
 
 - `ctx.scheduler.registerTask({ name, intervalMs, run })` is the heartbeat;
   the scheduler skips overlapping runs and uses `unref`'d timers.
-- `ctx.send(sessionId, content)` appends an `agent` message and emits
-  `message:outbound`; plugins never append messages directly.
+- `ctx.send(sessionId, content, metadata?)` appends an `agent` message and emits
+  `message:outbound`; plugins never append messages directly. The optional
+  `metadata` (`{origin?, turnId?}`) records provenance on the stored message.
+  The bridge tags every host turn end this way (`turn-end` → `origin:
+  'reply' | 'outreach' | 'unknown'`), which is what the `utility` policy's three
+  clocks read.
 - `teardown()` first sets an internal `#stopped` flag (so an in-flight heartbeat
   that is awaiting the LLM aborts before sending or emitting), then unsubscribes
   from `message:appended`, saves a final snapshot, cancels the heartbeat and

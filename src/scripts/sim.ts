@@ -27,17 +27,25 @@ import { Heartbeat } from '../builtins/proactive-chat/heartbeat.js';
 import { DelayedQueue } from '../builtins/proactive-chat/delayed-queue.js';
 import { GATE_SYSTEM_PROMPT } from '../builtins/proactive-chat/prompts.js';
 import { resolveProactiveChatConfig } from '../builtins/proactive-chat/config.js';
+import {
+  applyOutcome,
+  ReciprocityStore,
+  type ReciprocityConfig,
+} from '../builtins/proactive-chat/reciprocity.js';
 import { SendLog } from '../builtins/proactive-chat/sends.js';
 import type {
   EmotionState,
   ProactiveChatResolvedConfig,
   ProactiveDeliveryMode,
+  ProactivePolicy,
 } from '../builtins/proactive-chat/types.js';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+/** How long a delivery stays open before it is resolved `ignored`. */
+const ENGAGEMENT_WINDOW = 24 * HOUR;
 
 /** What the scripted LLM answers when the gate asks. */
 export type SimGateAnswer = 'defer' | 'silent';
@@ -60,6 +68,11 @@ export interface SimOptions {
   replyOffsetsMs?: number[];
   /** Gate mode: off (plain `score`), or `llm` answering one fixed verdict. */
   gate?: SimGateAnswer;
+  /**
+   * Which sending policy runs. `score` (the default) is the original pipeline;
+   * `utility` runs the adaptive-silence policy of phase 1.
+   */
+  policy?: ProactivePolicy;
   /** Extra raw config slice, merged over the scenario's defaults. */
   configOverrides?: Record<string, unknown>;
 }
@@ -122,6 +135,7 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
     ...(options.gate === undefined
       ? {}
       : { decision: { gate: { mode: 'llm', jevThreshold: 0.4 } } }),
+    ...(options.policy === undefined ? {} : { decision: { policy: options.policy } }),
     ...options.configOverrides,
   }) as ProactiveChatResolvedConfig;
 
@@ -149,13 +163,53 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
     heldEvents: 0,
     maxQueue: 0,
   };
+
+  // Reciprocity is driven by the outcome stream: a delivery stays open until the
+  // user answers it or the engagement window closes. The loop below does what
+  // `OutcomeTracker` does in the plugin — resolve the earliest open delivery on
+  // a user message, expire the rest — so the adaptive threshold sees the same
+  // evidence it would in production.
+  const reciprocity = new ReciprocityStore();
+  const reciprocityConfig: ReciprocityConfig = {
+    ewmaAlpha: config.decision.reciprocity.ewmaAlpha,
+    engagementWindowMs: ENGAGEMENT_WINDOW,
+    negativeCooldownMs: config.decision.reciprocity.negativeCooldownDays * DAY,
+  };
+  /** Deliveries awaiting an answer, oldest first. */
+  const openDeliveries: number[] = [];
+
+  /** Record a resolution, exactly as the plugin's `applyResolution` would. */
+  const resolve = (deliveredAt: number, engaged: boolean, at: number): void => {
+    reciprocity.set(
+      session.id,
+      applyOutcome(
+        reciprocity.get(session.id),
+        {
+          outcome: engaged ? 'engaged' : 'ignored',
+          latencyMs: Math.max(0, at - deliveredAt),
+          resolvedAt: at,
+        },
+        reciprocityConfig,
+      ),
+    );
+  };
+
+  /** Close expired deliveries, the lazy sweep the plugin runs each tick. */
+  const sweep = (at: number): void => {
+    while (openDeliveries.length > 0 && at - (openDeliveries[0] as number) > ENGAGEMENT_WINDOW) {
+      const deliveredAt = openDeliveries.shift() as number;
+      resolve(deliveredAt, false, at);
+    }
+  };
+
   /** Scheduled host activity markers and user replies, as absolute times. */
   const echoes: number[] = [];
   const replies: number[] = [...(options.replyOffsetsMs ?? [])].map((offset) => startAt + offset);
 
   /** The kernel's user-message path: append, then the plugin's emotion coupling. */
   const userMessage = (at: number): void => {
-    session.messages.push({ id: `u${at}`, sessionId: 'sim', role: 'user', content: 'hi', timestamp: at });    session.lastActivityAt = at;
+    session.messages.push({ id: `u${at}`, sessionId: 'sim', role: 'user', content: 'hi', timestamp: at });
+    session.lastActivityAt = at;
     emotion.set(
       session.id,
       applyUserMessageCoupling(emotion.get(session.id, at), {
@@ -163,6 +217,17 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
         interactionSocialNeedReset: config.emotion.interactionSocialNeedReset,
       }),
     );
+    // A user message is engagement: answer the earliest open delivery, and end
+    // the consecutive-unanswered streak.
+    const deliveredAt = openDeliveries.shift();
+    if (deliveredAt !== undefined) {
+      resolve(deliveredAt, true, at);
+    } else {
+      const state = reciprocity.get(session.id);
+      if (state.unansweredStreak !== 0) {
+        reciprocity.set(session.id, { ...state, unansweredStreak: 0 });
+      }
+    }
   };
   userMessage(startAt);
 
@@ -189,6 +254,21 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
         return { content: 'Hey, thinking of you!' };
       },
     },
+    reciprocity: {
+      get: (sessionId) => reciprocity.get(sessionId),
+      set: (sessionId, state) => reciprocity.set(sessionId, state),
+    },
+    // The pipeline's view of the outcome stream: record, sweep, and answer
+    // "is one still open?", which is what withholds a second greeting.
+    outcomes: {
+      recordDelivered: (event) => {
+        openDeliveries.push(event.deliveredAt);
+      },
+      sweep: (at) => {
+        sweep(at);
+      },
+      hasPending: () => openDeliveries.length > 0,
+    },
     bundle: () => ({
       sessionId: session.id,
       tailMessages: session.messages.slice(-20),
@@ -210,6 +290,7 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
         result.sends += 1;
         result.sendTimes.push(timestamp(now));
         result.firstSend ??= timestamp(now);
+        // The `delivered` line is written through `outcomes.recordDelivered`.
         if (options.activityEchoMs !== undefined) echoes.push(now + options.activityEchoMs);
         if (options.replyAfterOutreachMs !== undefined) replies.push(now + options.replyAfterOutreachMs);
       } else if (topic === 'proactive:held') {
@@ -227,6 +308,7 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
     return list.length > 0 && list[0]! <= now ? list.shift() : undefined;
   };
   for (now = startAt; now <= end; now += options.intervalMs) {
+    sweep(now);
     // Host activity first: it only moves the silence clock.
     for (let event = due(echoes); event !== undefined; event = due(echoes)) {
       session.lastActivityAt = event;
@@ -317,6 +399,33 @@ export const SIM_SCENARIOS: readonly SimScenario[] = [
     options: { ...DELEGATE_WITH_MARKER, gate: 'defer', intervalMs: 1_500 },
     // The same count as G1: a faster heartbeat no longer means more gate calls.
     expected: { sends: 0, gateCalls: 116, gateCallsPerDayMax: 50 },
+  },
+  // Phase 1: the utility policy. Measured, not designed — see the doc's §7.3.
+  {
+    id: 'U1',
+    description: 'utility; the user never answers; 4 weeks',
+    startAt: monday(9),
+    options: { days: WEEK * 4, intervalMs: 5 * MINUTE, deliveryMode: 'delegate', policy: 'utility' },
+    // The acceptance criterion of §8.2: at most two greetings in a silence
+    // episode, further apart each time, then quiet. The second comes after the
+    // first is swept as ignored (24h) and the threshold has doubled to 48h.
+    expected: { sends: 2, firstSend: 'Tue 09:10' },
+  },
+  {
+    id: 'U2',
+    description: 'utility; the user answers 5 min after every outreach; 2 weeks',
+    startAt: monday(9),
+    options: {
+      days: WEEK * 2,
+      intervalMs: 5 * MINUTE,
+      deliveryMode: 'delegate',
+      policy: 'utility',
+      replyAfterOutreachMs: 5 * MINUTE,
+    },
+    // The other half of §8.2: a user who always answers converges to the ~6h
+    // floor of the adaptive threshold — three contacts a day, at 07:00, 13:1x
+    // and 19:2x, not at a window edge.
+    expected: { sends: 37, firstSend: 'Tue 09:10' },
   },
 ];
 

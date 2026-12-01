@@ -29,14 +29,20 @@ import {
   OutcomeTracker,
   pendingDeliveries,
   type DeliveredOutcomeEvent,
+  type OutcomeResolvedPayload,
   type OutcomesSink,
 } from './outcomes.js';
+import { PolicyShadowLog, type PolicyShadowSink } from './policy-shadow.js';
+import { ReciprocityStore } from './reciprocity.js';
 import { SendLog } from './sends.js';
 import {
+  isProactivePersistedSession,
   PROACTIVE_CHAT_SNAPSHOT_VERSION,
+  PROACTIVE_CHAT_SNAPSHOT_VERSION_V1,
   type EmotionState,
   type HeldStub,
   type ProactiveChatSnapshot,
+  type ProactiveChatSnapshotAny,
   type ProactiveDeliveryHandler,
   type ProactivePersistedSession,
 } from './types.js';
@@ -57,11 +63,29 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+/**
+ * Hours a session stays in the snapshot after it was last written.
+ *
+ * NOTE: not used for retention *yet*. The kernel's sessions are in-memory, so a
+ * restored session can only be matched once the host recreates it — but
+ * `plugin.test.ts` pins the opposite of the design doc's §6.5.1 "dormant session"
+ * rule: a session that is not live at save time must be dropped, not kept.
+ * That file is this plugin's wiring oracle and is not modified, so dormant
+ * retention is deferred; only the timestamp is written, for the migration path
+ * and for phase 2, when candidates make retention worth revisiting.
+ */
+export const DORMANT_SESSION_TTL_HOURS = 24 * 7;
+
 /** Validate the outer snapshot envelope; inner entries are guarded per-field. */
-function isSnapshot(data: unknown): data is ProactiveChatSnapshot {
+function isSnapshot(data: unknown): data is ProactiveChatSnapshotAny {
   if (typeof data !== 'object' || data === null) return false;
   const record = data as Record<string, unknown>;
-  if (record['version'] !== PROACTIVE_CHAT_SNAPSHOT_VERSION) return false;
+  if (
+    record['version'] !== PROACTIVE_CHAT_SNAPSHOT_VERSION &&
+    record['version'] !== PROACTIVE_CHAT_SNAPSHOT_VERSION_V1
+  ) {
+    return false;
+  }
   if (!isFiniteNumber(record['savedAt'])) return false;
   const sessions = record['sessions'];
   return typeof sessions === 'object' && sessions !== null && !Array.isArray(sessions);
@@ -108,6 +132,12 @@ export interface ProactiveChatPluginOptions {
    * init-time replay of unresolved deliveries.
    */
   outcomesFs?: JsonlFs;
+  /**
+   * Optional `utility-shadow` stream override (tests). When absent and the
+   * policy is `utility-shadow`, a real {@link PolicyShadowLog} is built under the
+   * storage data dir.
+   */
+  shadow?: PolicyShadowSink;
 }
 
 /**
@@ -143,6 +173,9 @@ export class ProactiveChatPlugin implements Plugin {
   readonly #jevAuditOption: JevAuditSink | undefined;
   readonly #outcomesOption: OutcomesSink | undefined;
   readonly #outcomesFsOption: JsonlFs | undefined;
+  readonly #shadowOption: PolicyShadowSink | undefined;
+  /** Per-session reciprocity state; survives re-init only through the snapshot. */
+  readonly #reciprocity = new ReciprocityStore();
 
   constructor(options: ProactiveChatPluginOptions = {}) {
     this.#nowFn = options.now ?? (() => Date.now());
@@ -152,6 +185,7 @@ export class ProactiveChatPlugin implements Plugin {
     this.#jevAuditOption = options.jevAudit;
     this.#outcomesOption = options.outcomes;
     this.#outcomesFsOption = options.outcomesFs;
+    this.#shadowOption = options.shadow;
   }
 
   /** PluginContext captured at init; `undefined` before init / after teardown. */
@@ -198,6 +232,7 @@ export class ProactiveChatPlugin implements Plugin {
     // timestamps would otherwise survive teardown→init when the snapshot lacks
     // the session, and a live subscription would double-apply message coupling.
     this.#sends.clear();
+    this.#reciprocity.clear();
     this.#unsubscribeMessage?.();
     this.#unsubscribeMessage = undefined;
     const onWarn = this.#onWarn ?? defaultConfigWarn;
@@ -242,6 +277,8 @@ export class ProactiveChatPlugin implements Plugin {
     // flag) and keeps the lifecycle/scheduling concerns.
     const emotionStore = this.#emotionStore;
     const queue = this.#queue;
+    const reciprocity = this.#reciprocity;
+    const shadowEnabled = config.decision.policy === 'utility-shadow';
     this.#heartbeatModule = new Heartbeat({
       config,
       now: this.#nowFn,
@@ -266,7 +303,23 @@ export class ProactiveChatPlugin implements Plugin {
       audit: auditEnabled
         ? (this.#jevAuditOption ?? new JevAuditLog({ dataDir: ctx.storage.dataDir }))
         : undefined,
-      outcomes: outcomesTracker,
+      outcomes: {
+        recordDelivered: (event) => outcomesTracker.recordDelivered(event),
+        sweep: (atMs) => {
+          outcomesTracker.sweep(atMs);
+        },
+        hasPending: (sessionId) => this.#hasPendingOutreach(sessionId),
+      },
+      reciprocity: {
+        get: (sessionId) => reciprocity.get(sessionId),
+        set: (sessionId, state) => reciprocity.set(sessionId, state),
+      },
+      ...(shadowEnabled
+        ? {
+            shadow:
+              this.#shadowOption ?? new PolicyShadowLog({ dataDir: ctx.storage.dataDir }),
+          }
+        : {}),
       persist: () => this.#save(),
       isStopped: () => this.#stopped,
     });
@@ -299,6 +352,7 @@ export class ProactiveChatPlugin implements Plugin {
     this.#heartbeatModule = undefined;
     this.#outcomesTracker = undefined;
     this.#sends.clear();
+    this.#reciprocity.clear();
     this.#ctx = undefined;
     this.#config = undefined;
     this.#storage = undefined;
@@ -326,10 +380,21 @@ export class ProactiveChatPlugin implements Plugin {
       engagementWindowMs: config.outcomes.engagementWindowHours * 60 * 60 * 1000,
       now: this.#nowFn,
       emit: (payload) => {
+        // The adaptive threshold moves only where an outcome line was written.
+        this.#heartbeatModule?.applyResolution(payload.sessionId, {
+          outcome: payload.outcome,
+          latencyMs: payload.latencyMs,
+          resolvedAt: this.#nowFn(),
+        });
         ctx.eventBus.emit('outcome:resolved', payload);
       },
       initialDelivered,
     });
+  }
+
+  /** Whether a delivery for the session is still awaiting the user's answer. */
+  #hasPendingOutreach(sessionId: string): boolean {
+    return this.#outcomesTracker?.hasPending(sessionId) === true;
   }
 
   /** Couple a user message to the session's emotion state. */
@@ -357,6 +422,8 @@ export class ProactiveChatPlugin implements Plugin {
     // delivery (FIFO). Shares this one subscription — agent messages never reach
     // here, so the plugin's own outreach cannot mark itself engaged.
     this.#outcomesTracker?.resolveOnUserMessage(message.sessionId);
+    // The user is present: the consecutive-unanswered streak ends here.
+    this.#heartbeatModule?.noteUserPresence(message.sessionId);
     // What the gate reads first has just changed: its earlier verdict is stale.
     this.#heartbeatModule?.forgetGateVerdict(message.sessionId);
   }
@@ -398,6 +465,11 @@ export class ProactiveChatPlugin implements Plugin {
   /**
    * Restore persisted state, pruning to current rules and evolving emotions
    * forward by the wall-clock gap since the snapshot was taken.
+   *
+   * A version-1 file is read as version 2: `emotion`, `sends` and `queue` carry
+   * over untouched, and `reciprocity` starts at the cold-start state. `lastSeenAt`
+   * is **not** written here — the next save stamps it — and nothing reads it yet
+   * (dormant-session retention is deferred; see `DORMANT_SESSION_TTL_HOURS`).
    */
   #restore(): void {
     const storage = this.#storage;
@@ -424,10 +496,9 @@ export class ProactiveChatPlugin implements Plugin {
     const elapsed = Math.max(0, now - snapshot.savedAt);
 
     for (const [sessionId, raw] of Object.entries<unknown>(snapshot.sessions)) {
-      if (typeof raw !== 'object' || raw === null) continue;
-      const entry = raw as Record<string, unknown>;
+      if (!isProactivePersistedSession(raw)) continue;
 
-      const savedEmotion = entry['emotion'];
+      const savedEmotion = raw.emotion;
       // Out-of-range/tampered values are rejected by `isEmotionState` and fall
       // back to the pristine default; `clampEmotionState` guards the (currently
       // unreachable) in-range-but-unclamped case as defense in depth.
@@ -436,11 +507,14 @@ export class ProactiveChatPlugin implements Plugin {
         : DEFAULT_EMOTION_STATE;
       store.set(sessionId, evolveEmotion(emotion, elapsed, config.emotion));
 
-      const savedSends = entry['sends'];
-      if (Array.isArray(savedSends)) this.#sends.restore(sessionId, savedSends, now);
+      if (Array.isArray(raw.sends)) this.#sends.restore(sessionId, raw.sends, now);
 
-      const savedQueue = entry['queue'];
-      if (Array.isArray(savedQueue)) queue.restore(sessionId, savedQueue);
+      if (Array.isArray(raw.queue)) queue.restore(sessionId, raw.queue);
+
+      // v2 fields. A v1 entry has neither, and both defaults are correct: no
+      // outcomes have shaped this session yet, and it was last written at the
+      // snapshot's own timestamp.
+      if (raw.reciprocity !== undefined) this.#reciprocity.restore(sessionId, raw.reciprocity);
     }
   }
 
@@ -467,6 +541,7 @@ export class ProactiveChatPlugin implements Plugin {
         ...store.sessions(),
         ...this.#sends.sessionIds(),
         ...queue.sessions(),
+        ...this.#reciprocity.sessions(),
       ]);
       for (const sessionId of ids) {
         if (liveIds && !liveIds.has(sessionId)) continue;
@@ -475,10 +550,26 @@ export class ProactiveChatPlugin implements Plugin {
         const emotion = store.get(sessionId, now);
         const sends = this.#sends.recent(sessionId, now);
         const held = [...queue.entries(sessionId)];
+        const hasReciprocity = !this.#reciprocity.isPristine(sessionId);
         // Drop entries that carry no signal: a pristine-default emotion with no
-        // sends and no held stubs is indistinguishable from a fresh session.
-        if (held.length === 0 && sends.length === 0 && isDefaultEmotion(emotion)) continue;
-        sessions[sessionId] = { emotion, sends, queue: held };
+        // sends, no held stubs and a cold-start reciprocity is indistinguishable
+        // from a fresh session.
+        if (
+          held.length === 0 &&
+          sends.length === 0 &&
+          !hasReciprocity &&
+          isDefaultEmotion(emotion)
+        ) {
+          continue;
+        }
+        const reciprocity = this.#reciprocity.peek(sessionId);
+        sessions[sessionId] = {
+          emotion,
+          sends,
+          queue: held,
+          ...(reciprocity === undefined || !hasReciprocity ? {} : { reciprocity }),
+          lastSeenAt: now,
+        };
       }
 
       const snapshot: ProactiveChatSnapshot = {

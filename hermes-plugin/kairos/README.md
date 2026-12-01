@@ -150,16 +150,43 @@ with a marker line (`[kairos-proactive:<id>]`) and repeats the marker in the cal
 `marker` field; the plugin remembers it per session and drops a `pre_llm_call` that
 quotes it within 120 s. The sidecar independently drops the same echo on its side, so
 either layer alone is enough — but both must be current: rebuild `dist/` and re-copy
-this plugin together (contract version 2). A dropped echo logs
+this plugin together (contract version 3). A dropped echo logs
 `[kairos] dropped the echo of our own directive (session=…)`.
+
+### Turn provenance (`post_llm_call` → `turn-end`)
+
+The plugin registers `post_llm_call` and forwards each finished turn to the
+sidecar as a `turn-end` event (contract v3), carrying the assistant's reply so
+the sidecar can tell a reply from an outreach and read the reply itself:
+
+- **Origin.** `turn_origin` classifies the turn as `outreach` when its `turn_id`
+  was recorded while dropping that turn's echo (`remember_our_turn`, in the
+  echo-guard branch of `pre_llm_call`), or when the turn's user message quotes a
+  marker this plugin injected for that session (`turn_text_is_ours`). Everything
+  else is `reply`. The sidecar does not re-classify: it only maps an
+  unknown/invalid origin to `unknown`.
+- **Truncation.** `assistantResponse` and `userMessage` are each clipped to
+  `MAX_TURN_TEXT_CHARS` (4000) by `truncate_text`.
+- **Dedupe.** `HookForwarder.post_llm_call` claims the turn by `turn_id`
+  (`claim_turn`), so a host that fires the hook twice (retries, forks) forwards
+  one `turn-end`. A turn that maps to no event does not burn its id.
+- **Side questions.** A payload carrying `side_question_token` is a forked,
+  internal turn and is not forwarded.
+
+**`on_session_end` fallback.** `on_session_end` is registered *only* when
+`post_llm_call` registration fails (older hosts). It emits a content-less
+`turn-end` with `origin: unknown` — the same signal as the `agent-message` it
+replaced. Registering both would double every turn's signal, so they are
+alternatives, never both. `plugin.yaml` (`version: 0.2.0`) lists
+`post_llm_call` and keeps `on_session_end` as the documented fallback.
 
 ### Routing truth (session_id vs session_key)
 
 hermes exposes **two different** identifiers:
 
 - **`session_id`** — the internal agent/transcript id. Every lifecycle hook
-  (`pre_llm_call`, `on_session_end`) exposes only this, so it is the id the plugin
-  forwards to the sidecar as `sessionId`.
+  (`pre_llm_call`, `post_llm_call`, `on_session_end`) exposes only this, so it is the
+  id the plugin forwards to the sidecar as `sessionId`.
 - **`session_key`** — the gateway routing key (`agent:<profile>:<platform>:...`).
   `inject_message(session_key=...)` routes through `SessionStore.lookup_by_session_key`,
   a *different* key space.
@@ -201,10 +228,15 @@ What this means in practice:
    validates discovery + registration.
 2. **Sidecar is up** — the plugin polls `GET http://127.0.0.1:8671/health` and checks
    the per-boot nonce; watch the hermes log for `[kairos] sidecar is healthy` (or a
-   "did not report healthy" warning).
-3. **Make the gate fire quickly** — set a low `persistence.saveIntervalTicks` in the kairos
+   "did not report healthy" warning). `/health` also reports `contract: 3`, so a
+   mismatch with the plugin's `contract.json` is visible from either side.
+3. **Turn provenance is wired** — in `turn` mode a finished turn should reach the
+   sidecar as a `turn-end`; a dropped echo logs `[kairos] dropped the echo of our own
+   directive`. A host without `post_llm_call` logs
+   `post_llm_call hook unavailable (…); falling back to on_session_end` at registration.
+4. **Make the gate fire quickly** — set a low `persistence.saveIntervalTicks` in the kairos
    config so the engine evaluates often.
-4. **Unit tests** (no hermes, no network):
+5. **Unit tests** (no hermes, no network):
 
    ```bash
    python -m pytest hermes-plugin/kairos/tests/ -q
@@ -226,7 +258,9 @@ What this means in practice:
 | `hermes send failed: ... WinError 193` | On Windows the resolver prefers `hermes.exe` over the npm `hermes.cmd` shim, which CreateProcess cannot launch directly. Install/keep a real `hermes.exe` on `PATH` (or wrap the `.cmd` via `cmd /c` in a custom setup). |
 | No events reach the sidecar | Check the `[kairos] event forward failed` logs. Forwards are 0.5 s-timeout best-effort; after 5 consecutive failures they pause for 60 s, then retry. |
 | `[kairos] dropped the echo of our own directive` | Expected, once per outreach in `turn` mode: the plugin recognised the turn its own directive triggered and did not forward it as a user message. |
-| Every outreach is resolved `engaged` within seconds | The echo guard is inactive: one side is older than contract version 2. Run `npm run build` and re-copy this plugin so both are current. |
+| Every outreach is resolved `engaged` within seconds | The echo guard is inactive: one side is older than contract version 3. Run `npm run build` and re-copy this plugin so both are current. |
+| `post_llm_call hook unavailable (…); falling back to on_session_end` | The host has no `post_llm_call` hook, so every turn's signal is a content-less `turn-end` (`origin: unknown`). Upgrade hermes-agent to get reply text and `outreach` attribution. |
+| The sidecar never sees `origin: outreach` | Either the host passes no `turn_id` and the turn's user message does not quote our marker, or the echo guard is inactive. Check for the `dropped the echo of our own directive` log first. |
 | Injection weirdness after config change | Unload/reload plugins (`hermes plugins disable kairos && hermes plugins enable kairos`); `on_unload` stops the sidecar and the listener. |
 
 ## Layout

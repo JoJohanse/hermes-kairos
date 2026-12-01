@@ -49,11 +49,15 @@ class MockCtx:
         self.unload_callbacks = []
         self.injected = []
         self.inject_result = True
+        # Hook names this fake host does not know (e.g. an older hermes).
+        self.reject_hooks = set()
 
     def get_config(self, key, default=None):
         return self.config.get(key, default)
 
     def register_hook(self, name, fn):
+        if name in self.reject_hooks:
+            raise ValueError(f"unknown hook: {name}")
         self.hooks[name] = fn
         return fn
 
@@ -280,11 +284,68 @@ def test_build_event_skips_when_no_text():
     assert bridge.build_event("pre_llm_call", {"user_message": "hi"}) is None  # no session id
 
 
-def test_build_event_on_session_end_marks_agent_activity():
+def test_build_event_on_session_end_is_the_contentless_turn_end_fallback():
     event = bridge.build_event("on_session_end", {"session_key": "sess-3"})
-    assert event["type"] == "agent-message"
+    assert event["type"] == "turn-end"
     assert event["sessionId"] == "sess-3"
-    assert event["content"] == ""
+    assert event["origin"] == "unknown"
+    assert "assistantResponse" not in event
+
+
+def test_build_event_post_llm_call_carries_the_reply():
+    event = bridge.build_event("post_llm_call", {
+        "session_id": "sess-4",
+        "turn_id": "turn-9",
+        "user_message": "what's up",
+        "assistant_response": "not much",
+    }, now=lambda: 55.0)
+    assert event == {
+        "type": "turn-end",
+        "sessionId": "sess-4",
+        "origin": "reply",
+        "ts": 55.0,
+        "turnId": "turn-9",
+        "assistantResponse": "not much",
+        "userMessage": "what's up",
+    }
+
+
+def test_build_event_post_llm_call_skips_side_questions():
+    payload = {"session_id": "s", "turn_id": "t", "assistant_response": "x", "side_question_token": "abc"}
+    assert bridge.build_event("post_llm_call", payload) is None
+
+
+def test_build_event_post_llm_call_truncates_long_text():
+    long_text = "x" * (bridge.MAX_TURN_TEXT_CHARS + 500)
+    event = bridge.build_event("post_llm_call", {
+        "session_id": "s", "assistant_response": long_text, "user_message": long_text,
+    })
+    assert len(event["assistantResponse"]) == bridge.MAX_TURN_TEXT_CHARS
+    assert len(event["userMessage"]) == bridge.MAX_TURN_TEXT_CHARS
+
+
+def test_build_event_post_llm_call_reads_origin_from_the_turn_registry():
+    bridge.clear_our_turns()
+    bridge.clear_injections()
+    try:
+        # No id link yet, but the turn's user message quotes our marker.
+        bridge.remember_injection("s-own", "aa11")
+        directive = "[kairos-proactive:aa11]\nReach out"
+        assert bridge.build_event("post_llm_call", {
+            "session_id": "s-own", "turn_id": "t-own", "user_message": directive,
+        })["origin"] == "outreach"
+        # With the id recorded (the echo path does that), the text is not needed.
+        bridge.remember_our_turn("s-own", "t-own-2")
+        assert bridge.build_event("post_llm_call", {
+            "session_id": "s-own", "turn_id": "t-own-2",
+        })["origin"] == "outreach"
+        # Another session's turn is a reply even if it quotes the marker.
+        assert bridge.build_event("post_llm_call", {
+            "session_id": "s-other", "turn_id": "t-x", "user_message": directive,
+        })["origin"] == "reply"
+    finally:
+        bridge.clear_our_turns()
+        bridge.clear_injections()
 
 
 def test_extract_text_handles_shapes():
@@ -304,7 +365,8 @@ def test_hook_forwarder_dispatch_and_safety():
     forwarder = bridge.HookForwarder(forwarded.append, log=lambda _m: None)
     assert forwarder.pre_llm_call(session_key="s1", user_message="ping")["type"] == "user-message"
     assert forwarded[-1]["sessionId"] == "s1"
-    assert forwarder.on_session_end(session_key="s1")["type"] == "agent-message"
+    assert forwarder.post_llm_call(session_key="s1", turn_id="t1", assistant_response="pong")["type"] == "turn-end"
+    assert forwarder.on_session_end(session_key="s1")["type"] == "turn-end"
     assert forwarder.on_session_start(session_key="s1") is None
     assert forwarder.pre_llm_call(session_key="s1") is None
 
@@ -697,11 +759,41 @@ def _register_with_fakes(config=None, ctx=None, log=None, **kwargs):
 def test_register_wires_hooks_and_starts_sidecar():
     ctx, result, procs, _opener = _register_with_fakes()
     try:
-        assert set(ctx.hooks) == {"on_session_start", "on_session_end", "pre_llm_call", "pre_gateway_dispatch"}
+        # `post_llm_call` replaces `on_session_end`: both produce a turn-end, so
+        # registering them together would report every turn twice.
+        assert set(ctx.hooks) == {"on_session_start", "post_llm_call", "pre_llm_call", "pre_gateway_dispatch"}
         assert len(procs) == 1
         assert result["sidecar"].proc is procs[0]
         assert result["server"].running is True
         assert ctx.unload_callbacks, "on_unload must be registered"
+    finally:
+        result["teardown"]()
+
+
+def test_register_falls_back_to_on_session_end_without_post_llm_call():
+    """An older host has no `post_llm_call`; the content-less marker takes over."""
+    ctx = MockCtx()
+    ctx.reject_hooks = {"post_llm_call"}
+    ctx.config = {"settings": {"dataDir": _TEST_DATA_DIR, "token": "tok"}}
+    procs = []
+
+    def factory(*args, **kwargs_):
+        proc = FakeProc()
+        procs.append(proc)
+        return proc
+
+    result = bridge.register(
+        ctx,
+        popen_factory=factory,
+        opener=RecordingOpener(),
+        health_probe=lambda: True,
+        log=lambda _m: None,
+        sidecar_kwargs={"is_windows": False, "sleep": lambda _s: None},
+    )
+    try:
+        assert "on_session_end" in ctx.hooks
+        assert "post_llm_call" not in ctx.hooks
+        assert result["hooks_ok"] is True
     finally:
         result["teardown"]()
 
@@ -727,11 +819,11 @@ def test_register_hook_forwards_via_opener():
     ctx, result, _procs, opener = _register_with_fakes()
     try:
         ctx.hooks["pre_llm_call"](session_key="sess-hook", user_message="ping from test")
-        ctx.hooks["on_session_end"](session_key="sess-hook")
+        ctx.hooks["post_llm_call"](session_key="sess-hook", assistant_response="pong from test")
     finally:
         result["teardown"]()
     types = [json.loads(request.data.decode("utf-8"))["type"] for request in opener.requests]
-    assert types == ["user-message", "agent-message"]
+    assert types == ["user-message", "turn-end"]
     assert json.loads(opener.requests[0].data.decode("utf-8"))["content"] == "ping from test"
 
 
@@ -1052,18 +1144,47 @@ def test_register_hook_drops_the_echo_of_an_injected_directive():
         assert ctx.injected == [{"content": DIRECTIVE, "role": "user", "session_key": None}]
 
         # The turn that injection triggers comes straight back through the hooks.
-        assert ctx.hooks["pre_llm_call"](session_key="sess-7", user_message=DIRECTIVE) is None
-        # The turn-end marker and the user's real next message still go through.
-        assert ctx.hooks["on_session_end"](session_key="sess-7")["type"] == "agent-message"
+        assert ctx.hooks["pre_llm_call"](
+            session_key="sess-7", turn_id="turn-7", user_message=DIRECTIVE,
+        ) is None
+        # Its end is forwarded, and reported as an outreach rather than a reply.
+        turn_end = ctx.hooks["post_llm_call"](
+            session_key="sess-7", turn_id="turn-7", assistant_response="hey, thinking of you",
+        )
+        assert turn_end["type"] == "turn-end"
+        assert turn_end["origin"] == "outreach"
+        # The user's real next message and its reply still go through, as replies.
         assert ctx.hooks["pre_llm_call"](session_key="sess-7", user_message="still here!")
+        reply = ctx.hooks["post_llm_call"](
+            session_key="sess-7", turn_id="turn-8", user_message="still here!", assistant_response="good",
+        )
+        assert reply["origin"] == "reply"
     finally:
         result["teardown"]()
 
     forwarded = [json.loads(request.data.decode("utf-8")) for request in opener.requests]
-    assert [(event["type"], event["content"]) for event in forwarded] == [
-        ("agent-message", ""),
-        ("user-message", "still here!"),
+    assert [(event["type"], event.get("content"), event.get("origin")) for event in forwarded] == [
+        ("turn-end", None, "outreach"),
+        ("user-message", "still here!", None),
+        ("turn-end", None, "reply"),
     ]
+
+
+def test_post_llm_call_is_forwarded_once_per_turn():
+    """A host that fires the hook twice (a retry, a fork) reports one turn once."""
+    ctx, result, _procs, opener = _register_with_fakes()
+    try:
+        first = ctx.hooks["post_llm_call"](session_key="s", turn_id="t-dup", assistant_response="one")
+        second = ctx.hooks["post_llm_call"](session_key="s", turn_id="t-dup", assistant_response="one")
+        # A turn with no id is never de-duplicated (there is nothing to match on).
+        third = ctx.hooks["post_llm_call"](session_key="s", assistant_response="two")
+        fourth = ctx.hooks["post_llm_call"](session_key="s", assistant_response="two")
+    finally:
+        result["teardown"]()
+
+    assert first is not None and second is None
+    assert third is not None and fourth is not None
+    assert len(opener.requests) == 3
 
 
 def test_unload_forgets_tracked_injections():

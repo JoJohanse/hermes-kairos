@@ -163,6 +163,10 @@ interface HarnessOptions {
   audit?: JevAuditSink;
   /** Optional outcome hooks (delivery recording + engagement sweep). */
   outcomes?: HeartbeatDeps['outcomes'];
+  /** Optional reciprocity store (the `utility` policy's adaptive threshold). */
+  reciprocity?: HeartbeatDeps['reciprocity'];
+  /** Optional `utility-shadow` sink. */
+  shadow?: HeartbeatDeps['shadow'];
   /** Clock advance performed by the default `send` (late-clock assertions). */
   sendClockAdvanceMs?: number;
   /**
@@ -233,6 +237,8 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     jev: options.jev,
     audit: options.audit,
     outcomes: options.outcomes,
+    ...(options.reciprocity === undefined ? {} : { reciprocity: options.reciprocity }),
+    ...(options.shadow === undefined ? {} : { shadow: options.shadow }),
     bundle:
       options.bundle ??
       (options.realBundle
@@ -312,6 +318,24 @@ function eventsOf<K extends keyof HeartbeatEvents & string>(
   return harness.events
     .filter((event) => event.topic === topic)
     .map((event) => event.payload as HeartbeatEvents[K]);
+}
+
+/** Outcome hooks that record what the pipeline wrote. */
+function recordingOutcomes(): {
+  deliveries: DeliveredOutcomeEvent[];
+  sweeps: number[];
+  hooks: HeartbeatDeps['outcomes'];
+} {
+  const deliveries: DeliveredOutcomeEvent[] = [];
+  const sweeps: number[] = [];
+  return {
+    deliveries,
+    sweeps,
+    hooks: {
+      recordDelivered: (event) => deliveries.push(event),
+      sweep: (atMs) => sweeps.push(atMs),
+    },
+  };
 }
 
 describe('Heartbeat (per-session pipeline)', () => {
@@ -1554,23 +1578,6 @@ describe('Heartbeat (per-session pipeline)', () => {
   });
 
   describe('outcome recording', () => {
-    function recordingOutcomes(): {
-      deliveries: DeliveredOutcomeEvent[];
-      sweeps: number[];
-      hooks: HeartbeatDeps['outcomes'];
-    } {
-      const deliveries: DeliveredOutcomeEvent[] = [];
-      const sweeps: number[] = [];
-      return {
-        deliveries,
-        sweeps,
-        hooks: {
-          recordDelivered: (event) => deliveries.push(event),
-          sweep: (atMs) => sweeps.push(atMs),
-        },
-      };
-    }
-
     it('sweeps once per tick, before the user-message gate', async () => {
       const recorder = recordingOutcomes();
       const h = makeHarness({ outcomes: recorder.hooks });
@@ -1675,6 +1682,317 @@ describe('Heartbeat (per-session pipeline)', () => {
       await h.tick(session, atLocal(12, 30));
 
       expect(recorder.deliveries).toHaveLength(0);
+    });
+  });
+
+  describe('utility policy', () => {
+    /** A slice with the utility policy on, plus whatever the case needs. */
+    function utilitySlice(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+      const decision = {
+        policy: 'utility',
+        sendThreshold: 0.5,
+        quietHours: { start: '23:30', end: '07:00' },
+        timeWindows: [
+          { startMinute: 7 * 60, endMinute: 9 * 60, fitness: 1 },
+          { startMinute: 9 * 60, endMinute: 18 * 60, fitness: 0.8 },
+          { startMinute: 18 * 60, endMinute: 22 * 60, fitness: 1 },
+          { startMinute: 22 * 60, endMinute: 23 * 60 + 30, fitness: 0.5 },
+        ],
+        // The jitter would make "did it send now?" untestable.
+        utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 0 },
+      };
+      return { decision: { ...decision, ...overrides } };
+    }
+
+    /** A session whose single user message is `hoursAgo` hours old. */
+    function quietSession(h: Harness, hoursAgo: number): Session {
+      const session = h.userSession('hi');
+      const last = session.messages[0];
+      if (last) last.timestamp = h.clock.nowMs - hoursAgo * 3_600_000;
+      session.lastActivityAt = h.clock.nowMs - hoursAgo * 3_600_000;
+      return session;
+    }
+
+    it('is not the default: the score policy still runs without `policy`', () => {
+      const config = resolveProactiveChatConfig({});
+      expect(config.decision.policy).toBe('score');
+    });
+
+    it('vetoes a quiet-hours tick with zero LLM calls', async () => {
+      const h = makeHarness({ slice: utilitySlice(), startMs: atLocal(23, 0) });
+      const session = quietSession(h, 30);
+
+      await h.tick(session, atLocal(23, 45));
+
+      expect(h.llm.complete).not.toHaveBeenCalled();
+      expect(h.sent).toHaveLength(0);
+      const skipped = eventsOf(h, 'proactive:skipped');
+      expect(skipped).toHaveLength(1);
+      expect(skipped[0]?.reason).toBe('veto:quiet_hours');
+    });
+
+    it('a veto also stops an LLM emotion assessment from being spent', async () => {
+      // The assessment would otherwise run before the policy ever looks at the
+      // clock: a vetoed tick must be free in `utility` exactly as it is in
+      // `score`.
+      const h = makeHarness({
+        slice: {
+          ...utilitySlice(),
+          emotion: { useLlmAssessment: true, userMessageArousalBump: 0.3, interactionSocialNeedReset: 0.1 },
+        },
+        startMs: atLocal(23, 0),
+      });
+      const session = quietSession(h, 30);
+
+      await h.tick(session, atLocal(23, 45));
+
+      expect(h.llm.complete).not.toHaveBeenCalled();
+      expect(h.bundleCalls).toHaveLength(0);
+      expect(eventsOf(h, 'proactive:skipped')[0]?.reason).toBe('veto:quiet_hours');
+    });
+
+    it('spends nothing while the silence threshold has not been reached', async () => {
+      const h = makeHarness({ slice: utilitySlice(), startMs: atLocal(18, 0) });
+      const session = quietSession(h, 6);
+
+      await h.tick(session, atLocal(18, 0));
+
+      expect(h.llm.complete).not.toHaveBeenCalled();
+      expect(h.sent).toHaveLength(0);
+      expect(h.queue.size(session.id)).toBe(0); // no HOLD stub either
+    });
+
+    it('sends in a good window once the absence qualifies, with one LLM call', async () => {
+      const h = makeHarness({ slice: utilitySlice(), startMs: atLocal(18, 0) });
+      const session = quietSession(h, 30);
+
+      await h.tick(session, atLocal(18, 0));
+
+      expect(h.sent).toHaveLength(1);
+      expect(h.llm.complete).toHaveBeenCalledTimes(1); // generation only
+      expect(h.sendLog.get(session.id)).toEqual([atLocal(18, 0)]);
+    });
+
+    it('waits rather than sending at a bad moment that has a better one ahead', async () => {
+      // 15:30 sits in the 0.8 window; 18:00 (fitness 1) is inside the 3h horizon.
+      const h = makeHarness({ slice: utilitySlice({ sendThreshold: 0.6 }), startMs: atLocal(15, 30) });
+      const session = quietSession(h, 30);
+
+      await h.tick(session, atLocal(15, 30));
+
+      expect(h.sent).toHaveLength(0);
+      expect(h.llm.complete).not.toHaveBeenCalled();
+      // "wait" is not an event: only a full stop emits `proactive:skipped`.
+      expect(eventsOf(h, 'proactive:skipped')).toHaveLength(0);
+
+      // The better window arrives and the send happens.
+      await h.tick(session, atLocal(18, 0));
+      expect(h.sent).toHaveLength(1);
+    });
+
+    it('does not use the HOLD band: no stub is ever enqueued', async () => {
+      const h = makeHarness({ slice: utilitySlice({ sendThreshold: 0.99 }), startMs: atLocal(13, 30) });
+      const session = quietSession(h, 30);
+
+      await h.tick(session, atLocal(13, 30));
+
+      expect(h.queue.size(session.id)).toBe(0);
+      expect(eventsOf(h, 'proactive:held')).toHaveLength(0);
+    });
+
+    it('a gate defer refuses the send the arithmetic wanted', async () => {
+      const jev = new MockJevProvider({ results: { answers: { gate: choiceAnswer('defer', 0.4) } } });
+      const audit: JevAuditEntry[] = [];
+      const h = makeHarness({
+        slice: utilitySlice({ gate: { mode: 'jev', jevThreshold: 0.6, minIntervalMinutes: 15 } }),
+        startMs: atLocal(18, 0),
+        jev,
+        audit: { append: (entry) => audit.push(entry) },
+      });
+      const session = quietSession(h, 30);
+
+      await h.tick(session, atLocal(18, 0));
+
+      expect(jev.requests).toHaveLength(1);
+      expect(h.sent).toHaveLength(0);
+      expect(h.sendLog.size).toBe(0);
+      expect(audit).toHaveLength(1);
+      expect(audit[0]?.mappedOutcome).toBe('hold');
+    });
+
+    it('a gate initiate lets the send through (and is still one gate call)', async () => {
+      const jev = new MockJevProvider({ results: { answers: { gate: choiceAnswer('initiate', 0.9) } } });
+      const h = makeHarness({
+        slice: utilitySlice({ gate: { mode: 'jev', jevThreshold: 0.6, minIntervalMinutes: 15 } }),
+        startMs: atLocal(18, 0),
+        jev,
+      });
+      const session = quietSession(h, 30);
+
+      await h.tick(session, atLocal(18, 0));
+
+      expect(jev.requests).toHaveLength(1);
+      expect(h.sent).toHaveLength(1);
+    });
+
+    it('fails open: a gate error still sends, attributed to the attempted gate', async () => {
+      const jev: JevProvider = {
+        judge: async () => {
+          throw new Error('gate down');
+        },
+      };
+      const recorder = recordingOutcomes();
+      const h = makeHarness({
+        slice: utilitySlice({ gate: { mode: 'jev', jevThreshold: 0.6 } }),
+        startMs: atLocal(18, 0),
+        jev,
+        outcomes: recorder.hooks,
+      });
+      const session = quietSession(h, 30);
+
+      await h.tick(session, atLocal(18, 0));
+
+      expect(eventsOf(h, 'jev:error')).toHaveLength(1);
+      expect(h.sent).toHaveLength(1);
+      expect(recorder.deliveries[0]).toMatchObject({ gateMode: 'jev', gateFailed: true });
+    });
+
+    it('an engaged user is contacted sooner than a cold-start one', async () => {
+      const store = new Map<string, { engageEwma: number; unansweredStreak: number; resolvedCount: number; mutedUntil: number | null }>();
+      const reciprocity = {
+        get: (sessionId: string) =>
+          store.get(sessionId) ?? { engageEwma: 0.5, unansweredStreak: 0, resolvedCount: 0, mutedUntil: null },
+        set: (sessionId: string, state: typeof import('./reciprocity.js').INITIAL_RECIPROCITY) => {
+          store.set(sessionId, state);
+        },
+      };
+      const h = makeHarness({ slice: utilitySlice(), startMs: atLocal(18, 0), reciprocity });
+      const session = quietSession(h, 8);
+
+      await h.tick(session, atLocal(18, 0));
+      expect(h.sent).toHaveLength(0); // 8h < the cold-start 24h
+
+      store.set(session.id, {
+        engageEwma: 0.95,
+        unansweredStreak: 0,
+        resolvedCount: 20,
+        mutedUntil: null,
+      });
+      await h.tick(session, atLocal(18, 0));
+      expect(h.sent).toHaveLength(1); // 8h > the engaged ~6h
+    });
+
+    it('records a resolution into reciprocity and clears the streak on a user message', async () => {
+      const store = new Map<string, { engageEwma: number; unansweredStreak: number; resolvedCount: number; mutedUntil: number | null }>();
+      const h = makeHarness({
+        slice: utilitySlice(),
+        startMs: atLocal(18, 0),
+        reciprocity: {
+          get: (sessionId) =>
+            store.get(sessionId) ?? {
+              engageEwma: 0.5,
+              unansweredStreak: 0,
+              resolvedCount: 0,
+              mutedUntil: null,
+            },
+          set: (sessionId, state) => {
+            store.set(sessionId, state);
+          },
+        },
+      });
+
+      h.heartbeat.applyResolution('s1', { outcome: 'ignored', latencyMs: 0, resolvedAt: atLocal(18, 0) });
+      expect(store.get('s1')).toMatchObject({ unansweredStreak: 1, resolvedCount: 1 });
+      expect(store.get('s1')?.engageEwma).toBeLessThan(0.5);
+
+      h.heartbeat.noteUserPresence('s1');
+      expect(store.get('s1')?.unansweredStreak).toBe(0);
+      // The averaged rate is untouched: one reply is not a track record.
+      expect(store.get('s1')?.engageEwma).toBeLessThan(0.5);
+    });
+  });
+
+  describe('utility-shadow policy', () => {
+    it('records what it would have sent and delivers nothing at all', async () => {
+      const shadow: Array<{ type: string; sessionId: string; intent: string; actualOutcome: string }> = [];
+      const recorder = recordingOutcomes();
+      const h = makeHarness({
+        slice: {
+          decision: {
+            policy: 'utility-shadow',
+            sendThreshold: 0.05,
+            holdThreshold: 0.01,
+            quietHours: { start: '23:30', end: '07:00' },
+            utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 0 },
+          },
+        },
+        startMs: atLocal(18, 0),
+        shadow: { append: (event) => shadow.push(event as never) },
+        outcomes: recorder.hooks,
+      });
+      const session = h.userSession('hi');
+      const last = session.messages[0];
+      if (last) last.timestamp = atLocal(18, 0) - 30 * 3_600_000;
+      session.lastActivityAt = atLocal(18, 0) - 30 * 3_600_000;
+
+      await h.tick(session, atLocal(18, 0));
+
+      expect(shadow).toHaveLength(1);
+      expect(shadow[0]).toMatchObject({ type: 'would-send', sessionId: session.id, intent: 'resume' });
+      // `actualOutcome` is what `score` would have decided at the same moment —
+      // with these low thresholds it would also have generated.
+      expect(shadow[0]?.actualOutcome).toBe('generate');
+      // Nothing shipped: no send, no slot, no delivery line, no LLM call.
+      expect(h.sent).toHaveLength(0);
+      expect(h.sendLog.size).toBe(0);
+      expect(recorder.deliveries).toHaveLength(0);
+      expect(h.llm.complete).not.toHaveBeenCalled();
+    });
+
+    it('shows a disagreement when score would only have held', async () => {
+      const shadow: Array<{ actualOutcome: string }> = [];
+      // Both policies read `sendThreshold` (0.5), so they agree on that. They
+      // differ on what reaching it means: `score` may hold a stub for a later
+      // window, while `utility` looks ahead and picks the best moment itself.
+      const h = makeHarness({
+        slice: {
+          decision: {
+            policy: 'utility-shadow',
+            sendThreshold: 0.5,
+            holdThreshold: 0.45,
+            quietHours: { start: '23:30', end: '07:00' },
+            utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 0 },
+          },
+        },
+        startMs: atLocal(18, 0),
+        shadow: { append: (event) => shadow.push(event as never) },
+      });
+      const session = h.userSession('hi');
+      const last = session.messages[0];
+      if (last) last.timestamp = atLocal(18, 0) - 30 * 3_600_000;
+      session.lastActivityAt = atLocal(18, 0) - 30 * 3_600_000;
+
+      await h.tick(session, atLocal(18, 0));
+
+      // Whatever `score` would have banded, the line is written and nothing ships.
+      expect(shadow).toHaveLength(1);
+      expect(['generate', 'hold']).toContain(shadow[0]?.actualOutcome);
+      expect(h.sent).toHaveLength(0);
+    });
+
+    it('never records a send it would not have made', async () => {
+      const shadow: unknown[] = [];
+      const h = makeHarness({
+        slice: { decision: { policy: 'utility-shadow', quietHours: { start: '23:30', end: '07:00' } } },
+        startMs: atLocal(18, 0),
+        shadow: { append: (event) => shadow.push(event) },
+      });
+      const session = h.userSession('hi'); // just spoke: far below the threshold
+
+      await h.tick(session, atLocal(18, 0));
+
+      expect(shadow).toHaveLength(0);
+      expect(h.sent).toHaveLength(0);
     });
   });
 });

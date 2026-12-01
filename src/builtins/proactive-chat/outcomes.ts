@@ -222,6 +222,17 @@ export class OutcomeTracker {
     return this.#pending.length;
   }
 
+  /**
+   * Whether the session has a delivery still awaiting an answer.
+   *
+   * The `utility` policy's `resume` intent reads this: a silence episode gets one
+   * greeting at a time, because until the previous one is resolved there is no
+   * evidence yet about whether it was wanted.
+   */
+  hasPending(sessionId: string): boolean {
+    return this.#pending.some((event) => event.sessionId === sessionId);
+  }
+
   /** Record a successful delivery: append `delivered` and track it as pending. */
   recordDelivered(event: DeliveredOutcomeEvent): void {
     this.#pending.push(event);

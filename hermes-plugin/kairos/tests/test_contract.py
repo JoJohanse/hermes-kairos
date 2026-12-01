@@ -25,7 +25,7 @@ CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
 
 def test_contract_fixture_shape():
-    assert CONTRACT["version"] == 2
+    assert CONTRACT["version"] == 3
     for section in ("transport", "auth", "routes", "nonce", "sidecarArgv", "speakPayloads", "eventPayloads", "pidfile"):
         assert section in CONTRACT
 
@@ -126,21 +126,50 @@ def test_speak_inject_marker_matches_fixture():
 
 
 def test_event_payload_schema_matches_build_event():
-    for event_type, spec in CONTRACT["eventPayloads"].items():
-        if event_type == "user-message":
-            event = bridge.build_event("pre_llm_call", {"session_id": "s", "user_message": "hi"})
-        else:
-            event = bridge.build_event("on_session_end", {"session_id": "s"})
-        assert event is not None and event["type"] == spec["type"]
-        assert set(event.keys()) == set(spec["required"]) | set(spec["optional"])
+    """Every event a hook produces is exactly the documented shape.
+
+    ``turn-end`` is the one type whose optional fields are genuinely optional
+    (a turn with no id, or no text), so its full form is built here and the
+    minimal form is checked separately.
+    """
+    payloads = CONTRACT["eventPayloads"]
+
+    user_event = bridge.build_event("pre_llm_call", {"session_id": "s", "user_message": "hi"})
+    turn_event = bridge.build_event(
+        "post_llm_call",
+        {"session_id": "s", "turn_id": "t-1", "user_message": "hi", "assistant_response": "hello"},
+    )
+    legacy_event = bridge.build_event("on_session_end", {"session_id": "s"})
+    assert user_event is not None and turn_event is not None and legacy_event is not None
+
+    for event, spec in (
+        (user_event, payloads["user-message"]),
+        (turn_event, payloads["turn-end"]),
+        (legacy_event, payloads["turn-end"]),
+    ):
+        assert event["type"] == spec["type"]
+        assert set(spec["required"]) <= set(event.keys())
+        assert set(event.keys()) <= set(spec["required"]) | set(spec["optional"])
         for field, field_type in spec["fieldTypes"].items():
-            assert field in event
+            if field not in event:
+                continue
             value = event[field]
             if field_type == "string":
                 assert isinstance(value, str)
             elif field_type == "number":
                 assert isinstance(value, (int, float))
-    assert tuple(CONTRACT["eventPayloads"].keys()) == bridge.SUPPORTED_EVENT_TYPES
+
+    # The minimal turn-end (old host, no id, no text) is the fallback marker.
+    assert legacy_event["origin"] == "unknown"
+    assert "turnId" not in legacy_event and "assistantResponse" not in legacy_event
+    # A reply is classified as one; ours as an outreach.
+    assert turn_event["origin"] == "reply"
+    assert payloads["turn-end"]["originValues"] == ["reply", "outreach", "unknown"]
+
+    # The deprecated type is still accepted by the lane (version-mismatch path).
+    assert tuple(payloads.keys()) == bridge.SUPPORTED_EVENT_TYPES
+    assert "deprecated" in payloads["agent-message"]
+    assert "deprecated" not in payloads["turn-end"]
 
 
 def test_nonce_handshake_matches_fixture(monkeypatch):

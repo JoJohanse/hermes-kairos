@@ -23,13 +23,12 @@ import type {
   JudgmentUsage,
 } from '../../jev/types.js';
 import type { CompletionUsage, LLMProvider } from '../../llm/types.js';
+import { readClocks, userSideActivityAt, type ConversationClocks } from './clocks.js';
 import type { ContextBundle } from './context.js';
 import {
   decide,
   evaluateGuardrails,
   minutesOfDay,
-  ONE_DAY_MS,
-  ONE_HOUR_MS,
   type DecisionResult,
   type GuardrailInput,
 } from './decision.js';
@@ -38,7 +37,15 @@ import type { RescoreResult } from './delayed-queue.js';
 import { mergeEmotionAssessment, parseEmotionAssessment } from './emotion.js';
 import { GateMemo, gateFingerprint, type GateVerdict } from './gate-memo.js';
 import type { GateProvider, JevAuditEntry, JevAuditSink, JevAuditTickUsage } from './jev-audit.js';
-import type { DeliveredOutcomeEvent, OutcomeGateMode } from './outcomes.js';
+import type { DeliveredOutcomeEvent, OutcomeGateMode, OutcomeResolution } from './outcomes.js';
+import type { PolicyShadowSink } from './policy-shadow.js';
+import { evaluateUtility, countSends, type UtilityBreakdown, type UtilityDecision } from './policy-utility.js';
+import {
+  applyOutcome,
+  applyUserPresence,
+  type ReciprocityState,
+  type SilenceThresholdConfig,
+} from './reciprocity.js';
 import {
   EMOTION_ASSESSMENT_INSTRUCTION,
   GATE_RESPONSE_INSTRUCTION,
@@ -46,6 +53,7 @@ import {
 } from './prompts.js';
 import { generateThought, serializeContext, type ThoughtEngineResult } from './thought-engine.js';
 import type {
+  DecisionBreakdown,
   DecisionOutcome,
   EmotionState,
   HeldStub,
@@ -79,6 +87,24 @@ export interface DeliveryOutcomeHooks {
   recordDelivered(event: DeliveredOutcomeEvent): void;
   /** Lazily resolve deliveries older than the engagement window as `ignored`. */
   sweep(atMs: number): void;
+  /**
+   * Fold one resolution into the session's reciprocity state. Called from the
+   * same place the `resolved` line is written, so every threshold change has a
+   * line in the stream behind it.
+   */
+  applyResolution?(sessionId: string, resolution: {
+    outcome: OutcomeResolution;
+    latencyMs: number;
+    resolvedAt: number;
+  }): void;
+  /** A user message clears the consecutive-unanswered streak. */
+  noteUserPresence?(sessionId: string): void;
+  /**
+   * Whether the session has a delivery still awaiting an answer. A `resume`
+   * greeting is withheld while one is open: until the previous outreach is
+   * resolved we have no evidence about whether this user wants to be written to.
+   */
+  hasPending?(sessionId: string): boolean;
 }
 
 /** Everything one heartbeat pipeline needs; all I/O is injected. */
@@ -114,6 +140,18 @@ export interface HeartbeatDeps {
   audit?: JevAuditSink;
   /** Optional outcome feedback stream: records deliveries and sweeps stale ones. */
   outcomes?: DeliveryOutcomeHooks;
+  /**
+   * Per-session reciprocity, read by the `utility` policy to derive the adaptive
+   * silence threshold and written when an outcome resolves or the user speaks.
+   * Absent means a fresh state every tick, which is what a bare `Heartbeat`
+   * (tests, `sim`) wants.
+   */
+  reciprocity?: {
+    get(sessionId: string): ReciprocityState;
+    set(sessionId: string, state: ReciprocityState): void;
+  };
+  /** Optional `utility-shadow` sink: what the utility policy would have sent. */
+  shadow?: PolicyShadowSink;
   /** Context bundle builder (history tail bound by the plugin). */
   bundle: (sessionId: string, emotion: EmotionState, now: number) => ContextBundle | undefined;
   /** Sanctioned outbound path (`ctx.send`). */
@@ -184,21 +222,30 @@ export class Heartbeat {
 
     const sends = this.#deps.sends.recent(session.id, now);
     const lastSendAt = sends.length > 0 ? sends[sends.length - 1] : undefined;
+    const { sentThisHour, sentToday } = countSends(sends, now);
     const guardrails: GuardrailInput = {
       now,
       lastMessageAt: session.lastActivityAt,
       lastProactiveSendAt: lastSendAt,
-      sentThisHour: sends.filter((at) => now - at < ONE_HOUR_MS).length,
-      sentToday: sends.filter((at) => now - at < ONE_DAY_MS).length,
+      sentThisHour,
+      sentToday,
       config: config.decision,
       // Quiet hours and time windows follow the user's clock when one is configured.
       timeZone: config.timezone.user,
     };
 
-    // 1. Hard guardrails first: a vetoed tick never spends an LLM call.
-    const veto = evaluateGuardrails(guardrails);
+    // 1. Hard guardrails first: a vetoed tick never spends an LLM call. This must
+    //    happen before the emotion assessment in both policies — otherwise a
+    //    vetoed tick could still pay for an assessment.
+    const utilityPolicy = config.decision.policy !== 'score';
+    const vetoInput: GuardrailInput = utilityPolicy
+      ? // `utility` measures `recent_activity` from the user-side clock: our own
+        // outreach is cooldown's business, not activity's (design doc §6.2.1).
+        { ...guardrails, lastMessageAt: userSideActivityAt(readClocks(session, lastSendAt)) }
+      : guardrails;
+    const veto = evaluateGuardrails(vetoInput);
     if (veto !== null) {
-      this.#emitSkipped(session.id, veto);
+      this.#emitSkipped(session.id, utilityPolicy ? `veto:${veto}` : veto);
       return;
     }
 
@@ -216,6 +263,17 @@ export class Heartbeat {
         emotion = mergeEmotionAssessment(current, assessment.emotion);
         this.#deps.emotion.set(session.id, emotion);
       }
+    }
+
+    if (utilityPolicy) {
+      await this.#tickUtility(
+        session,
+        emotion,
+        now,
+        { lastSendAt, sentThisHour, sentToday, sends },
+        tickUsage,
+      );
+      return;
     }
 
     const decision = decide({ emotion, ...guardrails });
@@ -343,6 +401,218 @@ export class Heartbeat {
         this.#deps.audit?.append(entry);
       }
     }
+  }
+
+  /**
+   * The `utility` (and `utility-shadow`) branch of one tick.
+   *
+   * Ordering invariants, pinned in `heartbeat.test.ts`:
+   *
+   * - A hard veto ⇒ zero LLM calls (the veto is checked inside
+   *   `evaluateUtility`, before anything else can spend).
+   * - `none` / `wait` ⇒ zero LLM calls. Waiting is the common answer.
+   * - At most one gate call per tick, and the gate can only *refuse* a send the
+   *   deterministic policy already chose (`initiate` is what it needs to agree).
+   * - `utility-shadow` never delivers and never records a send slot: it only
+   *   writes what it would have done to the shadow stream.
+   *
+   * There is no HOLD band here: a `wait` is a decision, not a queued stub, and
+   * the next tick simply re-evaluates.
+   */
+  async #tickUtility(
+    session: Session,
+    emotion: EmotionState,
+    now: number,
+    counters: {
+      lastSendAt: number | undefined;
+      sentThisHour: number;
+      sentToday: number;
+      sends: readonly number[];
+    },
+    tickUsage: JevAuditTickUsage,
+  ): Promise<void> {
+    const { config } = this.#deps;
+    const clocks = readClocks(session, counters.lastSendAt);
+    const reciprocity = this.#deps.reciprocity?.get(session.id) ?? INITIAL_RECIPROCITY_STATE;
+    const silence: SilenceThresholdConfig = {
+      baseSilenceHours: config.decision.reciprocity.baseSilenceHours,
+      minSilenceHours: config.decision.reciprocity.minSilenceHours,
+      maxSilenceHours: config.decision.reciprocity.maxSilenceHours,
+      maxUnanswered: config.decision.reciprocity.maxUnanswered,
+    };
+
+    const verdict: UtilityDecision = evaluateUtility({
+      now,
+      clocks,
+      reciprocity,
+      silence,
+      utility: config.decision.utility,
+      decision: config.decision,
+      timeZone: config.timezone.user,
+      jitterSeed: session.id,
+      sentThisHour: counters.sentThisHour,
+      sentToday: counters.sentToday,
+      openOutreach: this.#deps.outcomes?.hasPending?.(session.id) === true,
+    });
+
+    if (verdict.kind !== 'send') {
+      // `wait` and `none` both mean "no LLM spend this tick", and both are the
+      // normal answer on most ticks. Only a hard veto is worth an event: the
+      // rest would be one `proactive:skipped` per heartbeat per session, which
+      // is noise the `score` policy never produced (`below_threshold` is emitted
+      // once, on the branch that would have generated).
+      if (verdict.kind === 'none' && verdict.reason.startsWith('veto:')) {
+        this.#emitSkipped(session.id, verdict.reason);
+      }
+      return;
+    }
+
+    if (config.decision.policy === 'utility-shadow') {
+      // A dry run: record what `utility` would have sent and end the tick. The
+      // `score` policy's tick is replaced, not doubled, so the comparison a
+      // shadow run exists for is recorded here instead: what would `score` have
+      // said at this same moment? `decide` is pure arithmetic and spends nothing.
+      const scoreOutcome = decide({
+        emotion,
+        now,
+        lastMessageAt: session.lastActivityAt,
+        lastProactiveSendAt: counters.lastSendAt,
+        sentThisHour: counters.sentThisHour,
+        sentToday: counters.sentToday,
+        config: config.decision,
+        ...(config.timezone.user === '' ? {} : { timeZone: config.timezone.user }),
+      }).outcome;
+      try {
+        this.#deps.shadow?.append({
+          type: 'would-send',
+          at: now,
+          sessionId: session.id,
+          intent: verdict.intent,
+          utility: verdict.utility,
+          threshold: verdict.breakdown.threshold,
+          actualOutcome: scoreOutcome,
+        });
+      } catch {
+        // A shadow stream must never break a heartbeat.
+      }
+      return;
+    }
+
+    // The deterministic policy said send. The gate may still refuse it — that is
+    // the direction the gate exists for — and a refusal costs no LLM call beyond
+    // the gate itself.
+    const synthetic: DecisionResult = {
+      outcome: 'generate',
+      score: verdict.utility,
+      breakdown: utilityBreakdownFor(verdict.breakdown, clocks, now, counters),
+      veto: null,
+    };
+
+    let gate: GateApplied | undefined;
+    let deliveryInfo: DeliveryOutcomeInfo = { gateMode: 'score', legacyOutcome: 'generate' };
+    if (this.#shouldApplyGate()) {
+      const gateGuardrails: GuardrailInput = {
+        now,
+        lastMessageAt: userSideActivityAt(clocks),
+        lastProactiveSendAt: clocks.lastOutreachAt,
+        sentThisHour: counters.sentThisHour,
+        sentToday: counters.sentToday,
+        config: config.decision,
+        timeZone: config.timezone.user,
+      };
+      const gateResult = await this.#applyGate(
+        session,
+        emotion,
+        synthetic,
+        now,
+        gateGuardrails,
+        tickUsage,
+      );
+      if (gateResult?.kind === 'applied') {
+        gate = gateResult;
+        deliveryInfo = {
+          gateMode: gate.provider,
+          legacyOutcome: gate.legacyOutcome,
+          ...(gate.pInitiate === undefined ? {} : { pInitiate: gate.pInitiate }),
+        };
+      } else if (gateResult?.kind === 'failed') {
+        // Fail open: the deterministic policy's `generate` stands, attributed to
+        // the gate that was attempted.
+        deliveryInfo = {
+          gateMode: gateResult.provider,
+          legacyOutcome: gateResult.legacyOutcome,
+          gateFailed: true,
+        };
+      }
+    }
+
+    try {
+      if (gate !== undefined && gate.outcome !== 'generate') {
+        // The gate refused a send the arithmetic wanted. Nothing goes out.
+        return;
+      }
+      if (config.delivery.mode === 'delegate') {
+        await this.#delegate(session, emotion, synthetic, now, deliveryInfo);
+        return;
+      }
+      const result = await this.#tryGenerate(session, emotion, synthetic, now, tickUsage);
+      if (this.#deps.isStopped()) return;
+      if (result === undefined) return;
+      if (result.kind === 'skipped') {
+        this.#emitSkipped(session.id, result.reason);
+        return;
+      }
+      await this.#deliver(result.candidate, deliveryInfo);
+    } finally {
+      // Same audit discipline as the `score` branch: a judgment audits once the
+      // tick's usage is known, and a reused verdict only when tokens were spent.
+      this.#appendGateAudit(gate, tickUsage);
+    }
+  }
+
+  /** Append a completed (or memo-reused) gate judgment's audit line, if any. */
+  #appendGateAudit(gate: GateApplied | undefined, tickUsage: JevAuditTickUsage): void {
+    const entry = gate?.auditEntry;
+    if (entry === undefined) return;
+    if (gate?.reused === true && !hasTickUsage(tickUsage)) return;
+    if (hasTickUsage(tickUsage)) entry.tickUsage = tickUsage;
+    this.#deps.audit?.append(entry);
+  }
+
+  /**
+   * Fold one outcome resolution into the session's reciprocity state.
+   *
+   * Called by the plugin from the same subscriptions that write the outcome
+   * stream, so the adaptive threshold can only move along with a line on disk.
+   */
+  applyResolution(
+    sessionId: string,
+    resolution: { outcome: OutcomeResolution; latencyMs: number; resolvedAt: number },
+  ): void {
+    const store = this.#deps.reciprocity;
+    if (store === undefined) return;
+    const config = this.#deps.config.decision.reciprocity;
+    store.set(
+      sessionId,
+      applyOutcome(store.get(sessionId), resolution, {
+        ewmaAlpha: config.ewmaAlpha,
+        engagementWindowMs: this.#deps.config.outcomes.engagementWindowHours * 3_600_000,
+        negativeCooldownMs: config.negativeCooldownDays * 24 * 3_600_000,
+      }),
+    );
+  }
+
+  /**
+   * A user message arrived: the user is present, so the consecutive-unanswered
+   * streak resets. The averaged response rate is deliberately untouched — one
+   * reply says "still here", not "always answers".
+   */
+  noteUserPresence(sessionId: string): void {
+    const store = this.#deps.reciprocity;
+    if (store === undefined) return;
+    const current = store.get(sessionId);
+    const next = applyUserPresence(current);
+    if (next !== current) store.set(sessionId, next);
   }
 
   /**
@@ -744,6 +1014,53 @@ interface DeliveryOutcomeInfo {
 function toJudgmentUsage(usage: CompletionUsage | undefined): JudgmentUsage | undefined {
   if (usage === undefined) return undefined;
   return { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens };
+}
+
+/** A fresh reciprocity state, mirroring `reciprocity.ts`'s `INITIAL_RECIPROCITY`. */
+const INITIAL_RECIPROCITY_STATE: ReciprocityState = {
+  engageEwma: 0.5,
+  unansweredStreak: 0,
+  resolvedCount: 0,
+  mutedUntil: null,
+};
+
+/**
+ * Express a utility verdict in the `DecisionBreakdown` shape every delivery and
+ * audit path already speaks, so `utility` needs no parallel plumbing.
+ *
+ * The emotion factors are read from the live state (they are still recorded for
+ * observability), while the four factors that actually decided the outcome carry
+ * the utility arithmetic: `intensity` is the candidate's `value`, `timeFitness`
+ * and `frequencyLimit` are its moment-quality factors, and `silenceFactor` is the
+ * ratio of absence to threshold, clamped — 1 means "at least as absent as the
+ * threshold requires".
+ */
+function utilityBreakdownFor(
+  breakdown: UtilityBreakdown,
+  clocks: ConversationClocks,
+  now: number,
+  counters: { sentThisHour: number; sentToday: number },
+): DecisionBreakdown {
+  const absenceMinutes = clocks.lastUserMessageAt === undefined
+    ? Number.POSITIVE_INFINITY
+    : Math.max(0, now - clocks.lastUserMessageAt) / 60_000;
+  const required = Math.max(1, breakdown.silenceThresholdMinutes);
+  const silenceFactor = Number.isFinite(absenceMinutes)
+    ? Math.min(1, absenceMinutes / required)
+    : 1;
+  return {
+    valence: 0,
+    arousal: 0,
+    socialNeed: 0,
+    intensity: breakdown.value,
+    timeFitness: breakdown.timeFitness,
+    silenceFactor,
+    frequencyLimit: breakdown.sendBudget,
+    silenceMinutes: absenceMinutes,
+    sentThisHour: counters.sentThisHour,
+    sentToday: counters.sentToday,
+    score: breakdown.utility,
+  };
 }
 
 /** Whether a tick made at least one token-bearing provider call. */

@@ -129,6 +129,13 @@ __all__ = [
     "forget_injection",
     "is_echo",
     "clear_injections",
+    "remember_our_turn",
+    "is_our_turn",
+    "forget_our_turns",
+    "clear_our_turns",
+    "turn_text_is_ours",
+    "claim_turn",
+    "MAX_TURN_TEXT_CHARS",
     "resolve_session_key_from_store",
     "register",
     "DEFAULT_PORT",
@@ -183,7 +190,14 @@ SIDECAR_ARGV_FLAGS = (
     "--port", "--host", "--token", "--callback-url", "--delivery-mode", "--data-dir", "--nonce",
 )
 SUPPORTED_SPEAK_KINDS = ("inject", "send")
-SUPPORTED_EVENT_TYPES = ("user-message", "agent-message")
+# `agent-message` is superseded by `turn-end` (contract v3) and kept only so a
+# sidecar from an older release still understands a newer plugin.
+SUPPORTED_EVENT_TYPES = ("user-message", "turn-end", "agent-message")
+# Per-text cap on `turn-end` text fields; the contract's `maxTextChars`.
+MAX_TURN_TEXT_CHARS = 4000
+# Turn ids whose `turn-end` was already forwarded, so a host that fires the hook
+# twice cannot forward the same turn twice.
+MAX_TRACKED_TURNS = 200
 
 # --- hot-path forwarding guard (F9) -----------------------------------------
 FORWARD_TIMEOUT_SEC = 0.5
@@ -594,6 +608,98 @@ def _live_injections(session_id: str, at: float) -> List[Tuple[str, float]]:
     else:
         _INJECTIONS.pop(session_id, None)
     return live
+
+
+# --- turn provenance (contract v3 `turn-end`) --------------------------------
+# `post_llm_call` reports every finished turn. The sidecar needs to know which of
+# them were caused by an injected directive, so it can tag the appended agent
+# message `origin: outreach` rather than `reply`. A turn is ours when its id was
+# seen with a marker we injected for that session, or when the user message the
+# turn carried quotes one of them (the host does not always pass `turn_id`
+# through to `pre_llm_call`, and older hosts pass no id at all).
+MAX_TRACKED_TURNS_BY_SESSION = 32
+
+# session_id -> {turn_id: marked_at}, bounded LRU across sessions.
+_OUR_TURNS: "OrderedDict[str, Dict[str, float]]" = OrderedDict()
+_OUR_TURNS_LOCK = threading.Lock()
+# turn ids already forwarded, so a host firing the hook twice forwards one event.
+_FORWARDED_TURNS: "OrderedDict[str, float]" = OrderedDict()
+_FORWARDED_TURNS_LOCK = threading.Lock()
+
+
+def turn_text_is_ours(session_id: str, text: str) -> bool:
+    """Whether ``text`` quotes a marker this plugin injected into ``session_id``.
+
+    Unlike :func:`is_echo` the window is the whole injection history still
+    remembered: a ``turn-end`` arrives after the turn finished, which can be much
+    later than the echo window if the host queued the turn behind a busy agent.
+    """
+    sid = str(session_id or "").strip()
+    if not sid or not text:
+        return False
+    with _INJECTIONS_LOCK:
+        return any(mark in text for mark, _injected_at in _INJECTIONS.get(sid, ()))
+
+
+def remember_our_turn(session_id: str, turn_id: str, now: Optional[float] = None) -> None:
+    """Record that ``turn_id`` in ``session_id`` was started by our directive."""
+    sid, tid = str(session_id or "").strip(), str(turn_id or "").strip()
+    if not sid or not tid:
+        return
+    at = time.time() if now is None else now
+    with _OUR_TURNS_LOCK:
+        turns = _OUR_TURNS.get(sid) or {}
+        turns[tid] = at
+        while len(turns) > MAX_TRACKED_TURNS_BY_SESSION:
+            turns.pop(next(iter(turns)))
+        _OUR_TURNS[sid] = turns
+        _OUR_TURNS.move_to_end(sid)
+        while len(_OUR_TURNS) > MAX_TRACKED_INJECTIONS:
+            _OUR_TURNS.popitem(last=False)
+
+
+def is_our_turn(session_id: str, turn_id: str) -> bool:
+    """Whether ``turn_id`` in ``session_id`` started from one of our directives."""
+    sid, tid = str(session_id or "").strip(), str(turn_id or "").strip()
+    if not sid or not tid:
+        return False
+    with _OUR_TURNS_LOCK:
+        return tid in (_OUR_TURNS.get(sid) or {})
+
+
+def forget_our_turns(session_id: str) -> None:
+    """Drop the recorded outreach turns of one session (tests / teardown)."""
+    sid = str(session_id or "").strip()
+    with _OUR_TURNS_LOCK:
+        _OUR_TURNS.pop(sid, None)
+
+
+def clear_our_turns() -> None:
+    """Forget every recorded outreach turn (tests / plugin unload)."""
+    with _OUR_TURNS_LOCK:
+        _OUR_TURNS.clear()
+    with _FORWARDED_TURNS_LOCK:
+        _FORWARDED_TURNS.clear()
+
+
+def claim_turn(turn_id: str, now: Optional[float] = None) -> bool:
+    """Claim ``turn_id`` for forwarding; ``False`` when it was already claimed.
+
+    A host may fire ``post_llm_call`` more than once for a turn (retries, forks).
+    The sidecar sees one `turn-end` per turn regardless, so the claim lives here,
+    next to the other turn bookkeeping.
+    """
+    tid = str(turn_id or "").strip()
+    if not tid:
+        return True
+    at = time.time() if now is None else now
+    with _FORWARDED_TURNS_LOCK:
+        if tid in _FORWARDED_TURNS:
+            return False
+        _FORWARDED_TURNS[tid] = at
+        while len(_FORWARDED_TURNS) > MAX_TRACKED_TURNS:
+            _FORWARDED_TURNS.popitem(last=False)
+    return True
 
 
 def _entry_session_key(entry: Any) -> str:
@@ -1359,12 +1465,36 @@ def extract_last_user_message(payload: MappingLike) -> str:
     return ""
 
 
+def truncate_text(text: str, limit: int = MAX_TURN_TEXT_CHARS) -> str:
+    """Clip ``text`` to at most ``limit`` characters (no marker is appended)."""
+    return text if len(text) <= limit else text[:limit]
+
+
+def turn_origin(session_id: str, turn_id: str, user_message: str) -> str:
+    """Classify a finished turn as ``outreach`` or ``reply``.
+
+    An outreach is a turn our own directive started. The id link is recorded when
+    the echo of that directive is dropped (`pre_llm_call` sees the marker and the
+    turn id together); when the host passes no id through, the turn's user message
+    still quotes the marker, which is just as conclusive.
+    """
+    if is_our_turn(session_id, turn_id):
+        return "outreach"
+    return "outreach" if turn_text_is_ours(session_id, user_message) else "reply"
+
+
 def build_event(hook: str, payload: MappingLike, *, now: Optional[Callable[[], float]] = None) -> Optional[Dict[str, Any]]:
     """Map a hermes hook payload to a kairos ``/events`` body (or None to skip).
 
     Conservative by design: only emits ``user-message`` when a user text is
-    clearly present, and ``agent-message`` (content-less activity marker) at
-    ``on_session_end`` — which hermes fires once per completed turn.
+    clearly present, and ``turn-end`` at ``post_llm_call`` — one line per finished
+    turn, carrying the assistant's reply so the sidecar can tell a reply from an
+    outreach and read the reply itself. ``on_session_end`` emits the content-less
+    ``turn-end`` marker, which is the old host's fallback and is then literally
+    the same information as the ``agent-message`` it replaced.
+
+    Mapping only: no registry is written here, so a replayed or twice-built event
+    reads the same. Per-turn de-duplication belongs to {@link HookForwarder}.
 
     NOTE: the ``sessionId`` here is hermes's internal ``session_id`` (lifecycle hooks
     do not expose the gateway ``session_key``); the return path translates it via the
@@ -1381,8 +1511,28 @@ def build_event(hook: str, payload: MappingLike, *, now: Optional[Callable[[], f
         if not text:
             return None
         return {"type": "user-message", "sessionId": session_id, "content": text, "ts": ts}
+    if hook == "post_llm_call":
+        # A side question is a forked, internal turn: not part of the conversation.
+        if payload.get("side_question_token"):
+            return None
+        turn_id = extract_text(payload.get("turn_id"))
+        user_message = extract_last_user_message(payload)
+        assistant = extract_text(payload.get("assistant_response"))
+        event: Dict[str, Any] = {
+            "type": "turn-end",
+            "sessionId": session_id,
+            "origin": turn_origin(session_id, turn_id, user_message),
+            "ts": ts,
+        }
+        if turn_id:
+            event["turnId"] = turn_id
+        if assistant:
+            event["assistantResponse"] = truncate_text(assistant)
+        if user_message:
+            event["userMessage"] = truncate_text(user_message)
+        return event
     if hook == "on_session_end":
-        return {"type": "agent-message", "sessionId": session_id, "content": "", "ts": ts}
+        return {"type": "turn-end", "sessionId": session_id, "origin": "unknown", "ts": ts}
     # on_session_start and anything else: no clear message text → skip.
     return None
 
@@ -1392,15 +1542,21 @@ class HookForwarder:
 
     ``pre_llm_call`` is checked against the echo guard first: the turn our own
     injected directive triggers arrives here as a user message and is dropped.
+    Dropping it is also where that turn's id is recorded as ours, so the matching
+    ``post_llm_call`` can report the turn as an outreach rather than a reply.
     """
 
     def __init__(self, forward: Callable[[Dict[str, Any]], Any], log: Optional[LogFn] = None,
                  now: Optional[Callable[[], float]] = None,
-                 is_echo: Callable[[str, str, Optional[float]], bool] = is_echo) -> None:
+                 is_echo: Callable[[str, str, Optional[float]], bool] = is_echo,
+                 remember_turn: Callable[[str, str, Optional[float]], None] = remember_our_turn,
+                 claim_turn: Callable[[str, Optional[float]], bool] = claim_turn) -> None:
         self._forward = forward
         self.log = _resolve_log(log)
         self._now = now
         self._is_echo = is_echo
+        self._remember_turn = remember_turn
+        self._claim_turn = claim_turn
 
     def on_session_start(self, **payload: Any) -> Optional[Dict[str, Any]]:
         return self._dispatch("on_session_start", payload)
@@ -1408,6 +1564,22 @@ class HookForwarder:
     def on_session_end(self, **payload: Any) -> Optional[Dict[str, Any]]:
         return self._dispatch("on_session_end", payload)
 
+    def post_llm_call(self, **payload: Any) -> Optional[Dict[str, Any]]:
+        # Build first, claim second: a turn that maps to no event (a side question)
+        # must not burn its id, but a turn that is forwarded is claimed so a retry
+        # or a fork cannot report it twice.
+        try:
+            event = build_event("post_llm_call", payload, now=self._now)
+            if event is None:
+                return None
+            turn_id = event.get("turnId")
+            if turn_id and not self._claim_turn(turn_id, self._now() if self._now is not None else None):
+                return None
+            self._forward(event)
+            return event
+        except Exception as exc:  # a hook must never raise into hermes
+            self.log(f"hook post_llm_call failed (ignored): {exc}")
+            return None
     def pre_llm_call(self, **payload: Any) -> Optional[Dict[str, Any]]:
         try:
             echoed = self._is_our_echo(payload)
@@ -1415,9 +1587,20 @@ class HookForwarder:
             self.log(f"echo check failed (ignored): {exc}")
             echoed = False
         if echoed:
+            self._record_our_turn(payload)
             self.log(f"dropped the echo of our own directive (session={session_key_from(payload)})")
             return None
         return self._dispatch("pre_llm_call", payload)
+
+    def _record_our_turn(self, payload: Dict[str, Any]) -> None:
+        """Remember that this turn id started from our directive (best effort)."""
+        try:
+            session_id = session_key_from(payload)
+            turn_id = extract_text(payload.get("turn_id"))
+            if session_id and turn_id:
+                self._remember_turn(session_id, turn_id, self._now() if self._now is not None else None)
+        except Exception as exc:
+            self.log(f"could not record the outreach turn (ignored): {exc}")
 
     def _is_our_echo(self, payload: Dict[str, Any]) -> bool:
         session_id = session_key_from(payload)
@@ -1833,8 +2016,19 @@ def register(
     hooks_ok = True
     try:
         ctx.register_hook("on_session_start", forwarder.on_session_start)
-        ctx.register_hook("on_session_end", forwarder.on_session_end)
         ctx.register_hook("pre_llm_call", forwarder.pre_llm_call)
+        # One `turn-end` per finished turn carries the assistant's reply (contract
+        # v3). When the host has no such hook, `on_session_end`'s content-less
+        # marker is the fallback — registering it unconditionally would double
+        # every turn's signal, so the two are alternatives.
+        post_registered = False
+        try:
+            ctx.register_hook("post_llm_call", forwarder.post_llm_call)
+            post_registered = True
+        except Exception as exc:
+            logger(f"post_llm_call hook unavailable ({exc}); falling back to on_session_end")
+        if not post_registered:
+            ctx.register_hook("on_session_end", forwarder.on_session_end)
         # F1: observe the real gateway session_key for incoming messages.
         ctx.register_hook("pre_gateway_dispatch", make_gateway_dispatch_hook(logger))
     except Exception as exc:
@@ -1858,6 +2052,10 @@ def register(
             clear_injections()
         except Exception as exc:
             logger(f"injection registry clear failed (ignored): {exc}")
+        try:
+            clear_our_turns()
+        except Exception as exc:
+            logger(f"turn registry clear failed (ignored): {exc}")
 
     try:
         ctx.on_unload(teardown)

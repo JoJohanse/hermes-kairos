@@ -28,7 +28,10 @@ import type {
   ProactiveChatResolvedConfig,
   ProactiveDeliveryMode,
   ProactiveGateMode,
+  ProactivePolicy,
+  ProactiveReciprocityConfig,
   ProactiveTimeWindow,
+  ProactiveUtilityConfig,
 } from './types.js';
 
 export type { ConfigWarnHandler } from '../../config/fields.js';
@@ -59,6 +62,23 @@ export interface ResolveProactiveChatConfigOptions {
   onWarn?: ConfigWarnHandler;
 }
 
+/** Default `utility` policy slice. */
+export const DEFAULT_UTILITY: ProactiveUtilityConfig = {
+  lookaheadMinutes: 180,
+  margin: 0.05,
+  jitterMinutes: 20,
+};
+
+/** Default adaptive silence threshold (design doc §6.4.2). */
+export const DEFAULT_RECIPROCITY: ProactiveReciprocityConfig = {
+  baseSilenceHours: 24,
+  minSilenceHours: 4,
+  maxSilenceHours: 168,
+  maxUnanswered: 2,
+  ewmaAlpha: 0.3,
+  negativeCooldownDays: 7,
+};
+
 /** Default proactive-chat configuration (also the base for {@link resolveProactiveChatConfig}). */
 export const DEFAULT_PROACTIVE_CHAT: ProactiveChatConfig = {
   enabled: true,
@@ -73,6 +93,9 @@ export const DEFAULT_PROACTIVE_CHAT: ProactiveChatConfig = {
     quietHours: { start: '23:30', end: '07:00' },
     timeWindows: [...DEFAULT_TIME_WINDOWS],
     gate: { mode: 'score', jevThreshold: 0.6, minIntervalMinutes: 15 },
+    policy: 'score',
+    reciprocity: { ...DEFAULT_RECIPROCITY },
+    utility: { ...DEFAULT_UTILITY },
   },
   emotion: {
     ...DEFAULT_EMOTION_DYNAMICS,
@@ -213,6 +236,25 @@ function proactiveGateModeFrom(
   if (value === undefined) return fallback;
   if (value === 'score' || value === 'jev' || value === 'llm') return value;
   warn({ field, value, reason: "expected 'score', 'jev' or 'llm'; using default" });
+  return fallback;
+}
+
+/** Parse a sending policy (`score` | `utility-shadow` | `utility`). */
+function proactivePolicyFrom(
+  source: Record<string, unknown>,
+  key: string,
+  fallback: ProactivePolicy,
+  warn: ConfigWarnHandler,
+  field: string,
+): ProactivePolicy {
+  const value = source[key];
+  if (value === undefined) return fallback;
+  if (value === 'score' || value === 'utility-shadow' || value === 'utility') return value;
+  warn({
+    field,
+    value,
+    reason: "expected 'score', 'utility-shadow' or 'utility'; using default",
+  });
   return fallback;
 }
 
@@ -421,6 +463,133 @@ export function resolveProactiveChatConfig(
   const timezone = asObject(root['timezone']);
   const userTimeZone = userTimeZoneFrom(timezone, defaults.timezone.user, warn);
 
+  // --- sending policy -------------------------------------------------------
+  const policy = proactivePolicyFrom(
+    decision,
+    'policy',
+    defaults.decision.policy,
+    warn,
+    'decision.policy',
+  );
+
+  // --- adaptive silence threshold ------------------------------------------
+  const reciprocityRaw = asObject(decision['reciprocity']);
+  // All four hour fields are durations; the ordering rule (min ≤ base ≤ max) is a
+  // semantic warning, not a rejection: the clamps still apply at use time.
+  const baseSilenceHours = numberField(
+    reciprocityRaw,
+    'baseSilenceHours',
+    defaults.decision.reciprocity.baseSilenceHours,
+    warn,
+    'decision.reciprocity.baseSilenceHours',
+  );
+  const minSilenceHours = numberField(
+    reciprocityRaw,
+    'minSilenceHours',
+    defaults.decision.reciprocity.minSilenceHours,
+    warn,
+    'decision.reciprocity.minSilenceHours',
+  );
+  const maxSilenceHours = numberField(
+    reciprocityRaw,
+    'maxSilenceHours',
+    defaults.decision.reciprocity.maxSilenceHours,
+    warn,
+    'decision.reciprocity.maxSilenceHours',
+  );
+  warnIf(
+    warn,
+    'decision.reciprocity',
+    {
+      minSilenceHours,
+      baseSilenceHours,
+      maxSilenceHours,
+    },
+    !(minSilenceHours <= baseSilenceHours && baseSilenceHours <= maxSilenceHours),
+    'expected minSilenceHours <= baseSilenceHours <= maxSilenceHours; the clamps still apply',
+  );
+  const ewmaAlphaValue = numberField(
+    reciprocityRaw,
+    'ewmaAlpha',
+    defaults.decision.reciprocity.ewmaAlpha,
+    warn,
+    'decision.reciprocity.ewmaAlpha',
+  );
+  const ewmaAlphaInRange = ewmaAlphaValue > 0 && ewmaAlphaValue <= 1;
+  warnIf(
+    warn,
+    'decision.reciprocity.ewmaAlpha',
+    ewmaAlphaValue,
+    !ewmaAlphaInRange,
+    'must be within (0, 1]; using default',
+  );
+  const negativeCooldownDaysValue = numberField(
+    reciprocityRaw,
+    'negativeCooldownDays',
+    defaults.decision.reciprocity.negativeCooldownDays,
+    warn,
+    'decision.reciprocity.negativeCooldownDays',
+  );
+  warnIf(
+    warn,
+    'decision.reciprocity.negativeCooldownDays',
+    negativeCooldownDaysValue,
+    negativeCooldownDaysValue < 0,
+    'must not be negative; using default',
+  );
+  const reciprocity: ProactiveReciprocityConfig = {
+    baseSilenceHours,
+    minSilenceHours,
+    maxSilenceHours,
+    maxUnanswered: numberField(
+      reciprocityRaw,
+      'maxUnanswered',
+      defaults.decision.reciprocity.maxUnanswered,
+      warn,
+      'decision.reciprocity.maxUnanswered',
+    ),
+    ewmaAlpha: ewmaAlphaInRange ? ewmaAlphaValue : defaults.decision.reciprocity.ewmaAlpha,
+    negativeCooldownDays:
+      negativeCooldownDaysValue >= 0
+        ? negativeCooldownDaysValue
+        : defaults.decision.reciprocity.negativeCooldownDays,
+  };
+
+  // --- utility policy -------------------------------------------------------
+  const utilityRaw = asObject(decision['utility']);
+  const marginValue = numberField(
+    utilityRaw,
+    'margin',
+    defaults.decision.utility.margin,
+    warn,
+    'decision.utility.margin',
+  );
+  const marginInRange = marginValue >= 0 && marginValue <= 1;
+  warnIf(
+    warn,
+    'decision.utility.margin',
+    marginValue,
+    !marginInRange,
+    'must be within [0, 1]; using default',
+  );
+  const utility: ProactiveUtilityConfig = {
+    lookaheadMinutes: numberField(
+      utilityRaw,
+      'lookaheadMinutes',
+      defaults.decision.utility.lookaheadMinutes,
+      warn,
+      'decision.utility.lookaheadMinutes',
+    ),
+    margin: marginInRange ? marginValue : defaults.decision.utility.margin,
+    jitterMinutes: numberField(
+      utilityRaw,
+      'jitterMinutes',
+      defaults.decision.utility.jitterMinutes,
+      warn,
+      'decision.utility.jitterMinutes',
+    ),
+  };
+
   const engagementWindowHoursValue = numberField(
     outcomes,
     'engagementWindowHours',
@@ -540,6 +709,9 @@ export function resolveProactiveChatConfig(
         jevThreshold,
         minIntervalMinutes: gateMinIntervalMinutes,
       },
+      policy,
+      reciprocity,
+      utility,
     },
     emotion: {
       decayRatePerHour: numberField(

@@ -1,7 +1,7 @@
 import type { EventBus } from '../core/event-bus.js';
 import type { SessionManager } from '../core/session-manager.js';
 import type { JsonStore } from '../core/storage.js';
-import type { Message } from '../core/types.js';
+import type { Message, MessageMetadata } from '../core/types.js';
 import type { JevProvider } from '../jev/types.js';
 import type { LLMProvider } from '../llm/types.js';
 import type { Scheduler } from '../scheduler/scheduler.js';
@@ -33,9 +33,10 @@ export interface PluginContext {
   config: Record<string, unknown>;
   /**
    * Send an outbound agent message to a session.
-   * Appends an `agent`-role message and emits `message:outbound`.
+   * Appends an `agent`-role message and emits `message:outbound`. The optional
+   * `metadata` records provenance (`origin`, `turnId`) on the appended message.
    */
-  send(sessionId: string, content: string): Promise<Message>;
+  send(sessionId: string, content: string, metadata?: MessageMetadata): Promise<Message>;
 }
 
 /**

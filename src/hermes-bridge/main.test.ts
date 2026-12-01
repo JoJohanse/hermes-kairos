@@ -13,6 +13,7 @@ import {
   OutreachMarkerLog,
 } from './echo-guard.js';
 import {
+  BRIDGE_CONTRACT_VERSION,
   BRIDGE_SHUTDOWN_SIGNALS,
   BridgeArgvError,
   createBridgeServer,
@@ -141,7 +142,7 @@ describe('hermes-bridge HTTP entry', () => {
     clock = 10_500;
     const response = await bridge.handleRequest(request({ method: 'GET', url: '/health' }));
     expect(response.status).toBe(200);
-    expect(response.body).toEqual({ ok: true, uptimeMs: 500 });
+    expect(response.body).toEqual({ ok: true, uptimeMs: 500, contract: BRIDGE_CONTRACT_VERSION });
     await bridge.close();
   });
 
@@ -202,6 +203,136 @@ describe('hermes-bridge HTTP entry', () => {
       ['user', 'hello'],
       ['agent', 'hi there'],
     ]);
+
+    await bridge.close();
+  });
+
+  it('records a turn-end with its origin and the assistant reply text', async () => {
+    const { bridge, runtime } = setup();
+
+    const reply = await bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        body: JSON.stringify({
+          type: 'turn-end',
+          sessionId: 's1',
+          origin: 'reply',
+          turnId: 't-1',
+          userMessage: 'what time is it?',
+          assistantResponse: 'just after nine',
+        }),
+      }),
+    );
+    expect(reply.status).toBe(202);
+    expect(reply.body).toEqual({ ok: true });
+
+    const outreach = await bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        body: JSON.stringify({
+          type: 'turn-end',
+          sessionId: 's1',
+          origin: 'outreach',
+          turnId: 't-2',
+          assistantResponse: 'hey, thinking of you',
+        }),
+      }),
+    );
+    expect(outreach.status).toBe(202);
+
+    const session = runtime.sessions.get('s1');
+    expect(
+      session?.messages.map((message) => [
+        message.role,
+        message.content,
+        message.metadata?.origin,
+        message.metadata?.turnId,
+      ]),
+    ).toEqual([
+      ['agent', 'just after nine', 'reply', 't-1'],
+      ['agent', 'hey, thinking of you', 'outreach', 't-2'],
+    ]);
+
+    await bridge.close();
+  });
+
+  it('accepts a content-less turn-end (an old host activity marker) as unknown origin', async () => {
+    const { bridge, runtime } = setup();
+
+    const response = await bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        body: JSON.stringify({ type: 'turn-end', sessionId: 's1' }),
+      }),
+    );
+    expect(response.status).toBe(202);
+
+    const session = runtime.sessions.get('s1');
+    expect(session?.messages.map((message) => [message.role, message.content])).toEqual([
+      ['agent', ''],
+    ]);
+    expect(session?.messages[0]?.metadata?.origin).toBe('unknown');
+
+    await bridge.close();
+  });
+
+  it('rejects a turn-end with a non-string field, and an unknown origin reads as unknown', async () => {
+    const { bridge, runtime } = setup();
+
+    const badText = await bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        body: JSON.stringify({ type: 'turn-end', sessionId: 's1', assistantResponse: 42 }),
+      }),
+    );
+    expect(badText.status).toBe(400);
+
+    const badTurn = await bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        body: JSON.stringify({ type: 'turn-end', sessionId: 's1', turnId: 7 }),
+      }),
+    );
+    expect(badTurn.status).toBe(400);
+
+    const badSession = await bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        body: JSON.stringify({ type: 'turn-end', sessionId: '  ' }),
+      }),
+    );
+    expect(badSession.status).toBe(400);
+
+    await bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        body: JSON.stringify({ type: 'turn-end', sessionId: 's1', origin: 'sideways' }),
+      }),
+    );
+    expect(runtime.sessions.get('s1')?.messages[0]?.metadata?.origin).toBe('unknown');
+
+    await bridge.close();
+  });
+
+  it('still accepts the deprecated agent-message as a blank unknown-origin turn', async () => {
+    const { bridge, runtime } = setup();
+
+    const response = await bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        body: JSON.stringify({ type: 'agent-message', sessionId: 's1', content: '' }),
+      }),
+    );
+    expect(response.status).toBe(202);
+    expect(runtime.sessions.get('s1')?.messages[0]?.metadata?.origin).toBe('unknown');
 
     await bridge.close();
   });
@@ -640,7 +771,11 @@ describe('sidecar HTTP hardening + contract (F3/F8/F10)', () => {
     const { base } = await start({ config: { token: 'tok' }, nonce: 'nonce-123' });
     const response = await fetch(`${base}/health`);
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, nonce: 'nonce-123' });
+    expect(await response.json()).toEqual({
+      ok: true,
+      nonce: 'nonce-123',
+      contract: BRIDGE_CONTRACT_VERSION,
+    });
   });
 
   it('POST /events without a bearer token is 401', async () => {
@@ -750,7 +885,7 @@ describe('sidecar HTTP hardening + contract (F3/F8/F10)', () => {
 
   it('matches the golden contract fixture: auth rule + argv + caps metadata', async () => {
     const contract = loadContract();
-    expect(contract.version).toBe(2);
+    expect(contract.version).toBe(BRIDGE_CONTRACT_VERSION);
     expect(contract.transport.contentType).toBe('application/json');
     expect(contract.transport.contentTypeHeader).toBe('content-type');
     expect(contract.transport.maxBodyBytes).toBe(MAX_BODY_BYTES);

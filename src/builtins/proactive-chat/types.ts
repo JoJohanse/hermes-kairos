@@ -7,6 +7,8 @@
  * shapes: the plugin owns its config slice end-to-end (see `config.ts`).
  */
 
+import type { ReciprocityState } from './reciprocity.js';
+
 /** Per-session emotional state driving the deterministic interest score. */
 export interface EmotionState {
   /** Pleasantness in `[0, 1]`; regresses toward `0.5` over time. */
@@ -105,6 +107,48 @@ export interface ProactiveDecisionConfig {
   timeWindows: ProactiveTimeWindow[];
   /** Second-stage gate policy (deterministic score band vs. Jev judgment). */
   gate: ProactiveGateConfig;
+  /** Which engine owns the send decision; see {@link ProactivePolicy}. */
+  policy: ProactivePolicy;
+  /** Adaptive silence threshold (the `utility` policy's `resume` timing). */
+  reciprocity: ProactiveReciprocityConfig;
+  /** The `utility` policy's lookahead and jitter. */
+  utility: ProactiveUtilityConfig;
+}
+
+/**
+ * Which sending policy runs.
+ *
+ * - `score` (default): the original arithmetic score and its HOLD band.
+ * - `utility-shadow`: run the utility policy beside `score` and record what it
+ *   *would* have sent, without ever sending. The comparison basis for a switch.
+ * - `utility`: the utility policy decides; `score`'s HOLD band is not used.
+ */
+export type ProactivePolicy = 'score' | 'utility-shadow' | 'utility';
+
+/** Adaptive silence threshold configuration (design doc §6.4.2). */
+export interface ProactiveReciprocityConfig {
+  /** Threshold at the neutral prior; adaptive between a quarter and twice it. */
+  baseSilenceHours: number;
+  /** Lower clamp. */
+  minSilenceHours: number;
+  /** Upper clamp. */
+  maxSilenceHours: number;
+  /** Consecutive unanswered deliveries at which `resume` greetings stop. */
+  maxUnanswered: number;
+  /** EWMA step for the response rate. */
+  ewmaAlpha: number;
+  /** Silence after a `negative` label, in days. `0` disables. */
+  negativeCooldownDays: number;
+}
+
+/** The `utility` policy's configuration (design doc §6.4.1). */
+export interface ProactiveUtilityConfig {
+  /** How far ahead to compare moment quality, in minutes. */
+  lookaheadMinutes: number;
+  /** How much better a future moment must be to justify waiting. */
+  margin: number;
+  /** Upper bound of the deterministic per-day send delay, in minutes. */
+  jitterMinutes: number;
 }
 
 /**
@@ -342,7 +386,10 @@ export interface ProactiveDeliveryPayload {
 export type ProactiveDeliveryHandler = (payload: ProactiveDeliveryPayload) => Promise<void>;
 
 /** Current schema version for {@link ProactiveChatSnapshot}. */
-export const PROACTIVE_CHAT_SNAPSHOT_VERSION = 1;
+export const PROACTIVE_CHAT_SNAPSHOT_VERSION = 2;
+
+/** The version-1 shape, still read (migrated in place on restore). */
+export const PROACTIVE_CHAT_SNAPSHOT_VERSION_V1 = 1;
 
 /** Persisted per-session plugin state. */
 export interface ProactivePersistedSession {
@@ -350,8 +397,18 @@ export interface ProactivePersistedSession {
   emotion: EmotionState;
   /** Proactive send timestamps (ms since epoch). */
   sends: number[];
-  /** Held HOLD-band stubs. */
+  /** Held HOLD-band stubs (only the `score` policy fills this). */
   queue: HeldStub[];
+  /**
+   * Reciprocity state (v2). Absent in a v1 entry and on a session that has never
+   * seen an outcome or a delivery; absence means "cold start".
+   */
+  reciprocity?: ReciprocityState;
+  /**
+   * Last wall-clock time this session was observed at, so a dormant entry knows
+   * how long it has been asleep and when to expire. Absent in v1.
+   */
+  lastSeenAt?: number;
 }
 
 /**
@@ -360,10 +417,36 @@ export interface ProactivePersistedSession {
  * Written by `JsonStore` under `<dataDir>/proactive-chat.json`. On restore the
  * plugin prunes time-sensitive entries and evolves emotions forward by the
  * wall-clock gap since `savedAt`.
+ *
+ * Version 2 adds `reciprocity` and `lastSeenAt`; a version-1 file is read as v2
+ * with the new fields defaulted (`emotion`, `sends` and `queue` carry over
+ * untouched). A version above the current one, or a broken envelope, warns and
+ * starts fresh.
  */
 export interface ProactiveChatSnapshot {
   version: typeof PROACTIVE_CHAT_SNAPSHOT_VERSION;
   /** Wall-clock time the snapshot was taken (ms since epoch). */
   savedAt: number;
   sessions: Record<string, ProactivePersistedSession>;
+}
+
+/** The version-1 envelope, as an older build wrote it. */
+export interface ProactiveChatSnapshotV1 {
+  version: typeof PROACTIVE_CHAT_SNAPSHOT_VERSION_V1;
+  savedAt: number;
+  sessions: Record<string, Omit<ProactivePersistedSession, 'reciprocity' | 'lastSeenAt'>>;
+}
+
+/** Either version, as read off disk before migration. */
+export type ProactiveChatSnapshotAny = ProactiveChatSnapshot | ProactiveChatSnapshotV1;
+
+/** Whether a raw entry is a well-formed v2 session record. */
+export function isProactivePersistedSession(value: unknown): value is ProactivePersistedSession {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record['emotion'] === 'object' &&
+    record['emotion'] !== null &&
+    Array.isArray(record['sends'])
+  );
 }

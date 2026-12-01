@@ -28,6 +28,7 @@ import {
   type HermesConfig,
 } from '../config/config.js';
 import { HermesRuntime } from '../core/runtime.js';
+import type { MessageOrigin } from '../core/types.js';
 import { ProactiveChatPlugin } from '../builtins/proactive-chat/index.js';
 import type {
   ProactiveDelegateEvent,
@@ -133,6 +134,12 @@ export interface BridgeServerDeps {
    * own directive can be recognised on the way back in. Defaults to a fresh log.
    */
   markers?: OutreachMarkerLog;
+  /**
+   * Contract version this build speaks, reported by `GET /health` so a mismatch
+   * with the plugin's `contract.json` is diagnosable. Defaults to
+   * {@link BRIDGE_CONTRACT_VERSION}.
+   */
+  contractVersion?: number;
 }
 
 /** HTTP server holder returned by {@link createBridgeServer}. */
@@ -155,6 +162,13 @@ export interface BridgeServer {
 type CallbackPayload =
   | { kind: 'inject'; sessionId: string; directive: string; score: number; marker: string }
   | { kind: 'send'; sessionId: string; content: string; score: number };
+
+/**
+ * Version of the Bridge ↔ plugin contract this build speaks. Must equal
+ * `contract.json`'s `version`; reported by `GET /health` so a version mismatch is
+ * diagnosable from either lane.
+ */
+export const BRIDGE_CONTRACT_VERSION = 3;
 
 /** Per-request callback timeout. */
 export const CALLBACK_TIMEOUT_MS = 5_000;
@@ -323,6 +337,8 @@ interface ResolvedBridgeDeps {
   nonce: string | undefined;
   /** Markers issued for outgoing directives; `/events` uses them to drop our own echo. */
   markers: OutreachMarkerLog;
+  /** Contract version reported by `GET /health`. */
+  contractVersion: number;
 }
 
 /** Delivery transport dependencies (callback URL + injected transport). */
@@ -370,7 +386,14 @@ function parseJson(body: string): unknown {
   }
 }
 
-/** `POST /events`: feed one message into the kernel session store. */
+/**
+ * `POST /events`: feed one message into the kernel session store.
+ *
+ * Three event types arrive: `user-message` (a user turn), `turn-end` (a finished
+ * host turn, with the assistant's reply text) and the deprecated `agent-message`
+ * (a content-less activity marker from an older plugin). All of them move the
+ * session's activity clock; the first two also record provenance.
+ */
 async function handleEvents(deps: ResolvedBridgeDeps, body: string): Promise<BridgeResponse> {
   const parsed = parseJson(body);
   if (!isPlainRecord(parsed)) {
@@ -378,10 +401,15 @@ async function handleEvents(deps: ResolvedBridgeDeps, body: string): Promise<Bri
   }
   const type = parsed['type'];
   const sessionId = parsed['sessionId'];
-  const content = parsed['content'];
 
+  if (type === 'turn-end') return handleTurnEnd(deps, parsed);
+
+  const content = parsed['content'];
   if (type !== 'user-message' && type !== 'agent-message') {
-    return { status: 400, body: { error: "type must be 'user-message' or 'agent-message'" } };
+    return {
+      status: 400,
+      body: { error: "type must be 'user-message', 'turn-end' or 'agent-message'" },
+    };
   }
   if (typeof sessionId !== 'string' || sessionId.trim() === '') {
     return { status: 400, body: { error: 'sessionId must be a non-empty string' } };
@@ -399,13 +427,55 @@ async function handleEvents(deps: ResolvedBridgeDeps, body: string): Promise<Bri
 
   deps.runtime.sessions.getOrCreate(sessionId);
   if (type === 'agent-message') {
-    // Speak through the runtime's single speak path so `message:outbound` fires
-    // exactly as it would for a plugin speaking via `ctx.send`.
-    await deps.runtime.send(sessionId, content);
+    // Deprecated (contract v3): a content-less activity marker. Speak through the
+    // runtime's single speak path so `message:outbound` fires exactly as it would
+    // for a plugin speaking via `ctx.send`.
+    await deps.runtime.send(sessionId, content, { origin: 'unknown' });
     return { status: 202, body: { ok: true } };
   }
   // User messages only need `message:appended` for emotion coupling.
   deps.runtime.sessions.appendMessage(sessionId, 'user', content);
+  return { status: 202, body: { ok: true } };
+}
+
+/** The `origin` values `turn-end` may carry; anything else reads as `unknown`. */
+function parseOrigin(value: unknown): MessageOrigin {
+  return value === 'reply' || value === 'outreach' || value === 'unknown' ? value : 'unknown';
+}
+
+/**
+ * `POST /events` for `turn-end`: one finished host turn.
+ *
+ * The turn's text is appended through the speak path with provenance, so the
+ * `utility` policy can tell a reply from an outreach. An `outreach` turn is our
+ * own directive being answered — the text is the host's composition of it — and
+ * a `reply` is the host answering a user. Blank text (`origin: unknown`, an old
+ * host's `on_session_end` marker) is still appended: it refreshes the session's
+ * activity clock, which is all it ever meant.
+ */
+async function handleTurnEnd(
+  deps: ResolvedBridgeDeps,
+  parsed: Record<string, unknown>,
+): Promise<BridgeResponse> {
+  const sessionId = parsed['sessionId'];
+  if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+    return { status: 400, body: { error: 'sessionId must be a non-empty string' } };
+  }
+  const origin = parseOrigin(parsed['origin']);
+  const assistantResponse = parsed['assistantResponse'];
+  const turnId = parsed['turnId'];
+  if (assistantResponse !== undefined && typeof assistantResponse !== 'string') {
+    return { status: 400, body: { error: 'assistantResponse must be a string' } };
+  }
+  if (turnId !== undefined && typeof turnId !== 'string') {
+    return { status: 400, body: { error: 'turnId must be a string' } };
+  }
+
+  deps.runtime.sessions.getOrCreate(sessionId);
+  await deps.runtime.send(sessionId, assistantResponse ?? '', {
+    origin,
+    ...(turnId === undefined || turnId === '' ? {} : { turnId }),
+  });
   return { status: 202, body: { ok: true } };
 }
 
@@ -430,15 +500,23 @@ async function handleBridgeRequest(
   }
 
   if (isHealth) {
-    // Contract shape is `{ok, nonce}`; without a configured nonce (in-memory
-    // route tests) fall back to the legacy uptime shape.
+    // Contract shape is `{ok, nonce, contract}`; without a configured nonce
+    // (in-memory route tests) fall back to the legacy uptime shape, which still
+    // reports the contract version so a mismatch is diagnosable either way.
     if (deps.nonce === undefined) {
       return {
         status: 200,
-        body: { ok: true, uptimeMs: Math.max(0, deps.now() - deps.startedAt) },
+        body: {
+          ok: true,
+          uptimeMs: Math.max(0, deps.now() - deps.startedAt),
+          contract: deps.contractVersion,
+        },
       };
     }
-    return { status: 200, body: { ok: true, nonce: deps.nonce } };
+    return {
+      status: 200,
+      body: { ok: true, nonce: deps.nonce, contract: deps.contractVersion },
+    };
   }
   if (request.method === 'POST' && path === '/events') {
     return handleEvents(deps, request.body);
@@ -629,6 +707,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServer {
     startedAt: now(),
     nonce: deps.nonce,
     markers: deps.markers ?? new OutreachMarkerLog({ now }),
+    contractVersion: deps.contractVersion ?? BRIDGE_CONTRACT_VERSION,
   };
 
   const detach = deps.attachCallbacks === false ? () => {} : attachCallbacks(resolved);

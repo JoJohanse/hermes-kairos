@@ -35,6 +35,24 @@ describe('baseline simulation (npm run sim)', () => {
     expect(g1.gateCalls / 7).toBeLessThanOrEqual(24);
   });
 
+  it('the utility policy meets its two acceptance criteria (phase 1)', async () => {
+    const never = await runSimulation(scenario('U1').startAt, scenario('U1').options);
+    // At most two greetings in a silence episode.
+    expect(never.sends).toBeLessThanOrEqual(2);
+    // ...and the second one later than the first.
+    const [first, second] = never.sendTimes;
+    expect(first).toBeDefined();
+    if (first !== undefined && second !== undefined) {
+      expect(second).not.toBe(first);
+    }
+
+    const always = await runSimulation(scenario('U2').startAt, scenario('U2').options);
+    // A user who always answers converges to the ~6h floor: about three a day.
+    const perDay = always.sends / scenario('U2').options.days;
+    expect(perDay).toBeGreaterThan(2);
+    expect(perDay).toBeLessThan(4);
+  }, 90_000);
+
   it('reports a drift with the numbers on both sides', async () => {
     const base = scenario('B');
     const result = await runSimulation(base.startAt, base.options);

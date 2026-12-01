@@ -36,6 +36,12 @@ should use these names for modules and seams, not invented synonyms.
   host's `pre_llm_call` as a `user-message`. It is never user activity: both
   lanes drop it by the directive's **marker** (`[kairos-proactive:<id>]`),
   which the bridge stamps on every `inject` directive it sends.
+- **Turn end** — the host's signal that one turn finished (`turn-end`, contract
+  v3), carrying the assistant's text and its `origin` (`reply` / `outreach` /
+  `unknown`). The Python lane classifies `origin`; the sidecar appends the text
+  through the speak path with `{origin, turnId}` metadata, and blank text is
+  still appended (it is the old activity marker). Supersedes the deprecated
+  content-less `agent-message`.
 
 ## proactive-chat
 
@@ -65,5 +71,45 @@ should use these names for modules and seams, not invented synonyms.
   At most one delivery per tick; extra promoted stubs re-enqueue.
 - **Thought** — LLM-generated proactive content (or an LLM veto via `SKIP`).
 - **Snapshot** — the plugin's persisted state (`proactive-chat.json`):
-  emotion states, send timestamps, held stubs. Restores prune and evolve to
-  the reload clock.
+  emotion states, send timestamps, held stubs, reciprocity state and
+  `lastSeenAt` (v2; a v1 file is read as v2). Restores prune and evolve to the
+  reload clock. Dormant-session retention is not implemented — a session not
+  live at save time is dropped.
+- **Policy** — which engine owns the send decision: `score` (the arithmetic
+  score and its HOLD band, the default and byte-identical to the pre-policy
+  plugin), `utility-shadow` (runs the utility policy and records what it would
+  have sent, ships nothing — it *replaces* the tick's outcome, so `score` does
+  not run either), or `utility` (the utility policy decides; no HOLD band).
+  Switched by `decision.policy`; the utility branch is only entered when it is
+  not `score`.
+- **Utility policy** — the "is now the best moment I can see?" policy
+  (`policy-utility.ts`): eligibility, then `U(t) = value × timeFitness ×
+  rhythm × heat × sendBudget`, then a lookahead comparison that makes **wait** a
+  first-class answer. Phase 1 has only the `resume` intent, so `value` / `rhythm`
+  / `heat` are 1 and θ is `sendThreshold`; a send is additionally jittered by a
+  deterministic `[0, jitterMinutes]` delay so it does not land on a window edge.
+- **Three clocks** — `lastUserMessageAt` (user absence), `lastAgentReplyAt`
+  (last non-outreach agent message: turn end) and `lastOutreachAt` (send log:
+  fatigue), read by `readClocks` in `clocks.ts`. Only the `utility` policy
+  distinguishes them; `score` keeps reading `session.lastActivityAt`.
+- **Reciprocity** — per-session record of how the user answered our outreach
+  (`engageEwma`, `unansweredStreak`, `resolvedCount`, `mutedUntil`), the sole
+  driver of the adaptive threshold. Its single source of truth is the outcome
+  stream: it is written only where a `resolved` line is written
+  (`applyResolution`), and a user message clears the streak
+  (`applyUserPresence`).
+- **Adaptive silence threshold** — `clamp(baseSilenceHours ×
+  clamp(2(1−engageEwma), 0.25, 2) × 2^unansweredStreak, minSilenceHours,
+  maxSilenceHours)`: a user who answers fast converges toward the ~6h floor, one
+  who is ignored doubles up to the 168h ceiling. `resume` also stops entirely
+  while a delivery is unresolved (`outreach_pending`) or once the streak reaches
+  `maxUnanswered`.
+- **Shadow policy** — `utility-shadow`: the utility policy runs in place of the
+  shipping decision and appends a `would-send` line to `policy-shadow.jsonl`
+  (ids and numbers only), never delivering, never recording a send slot and
+  never calling an LLM. The line's `actualOutcome` is what `score`'s arithmetic
+  would have banded at the same moment, so one file shows where the two
+  policies disagree. A dry run of `utility`, not "production plus logging".
+- **Candidate** — a proposed outreach with intent, evidence and a validity
+  window. **Phase 2 only**: phase 1's `utility` policy has just the `resume`
+  intent and no candidate selection, ranking, rhythm or heat.

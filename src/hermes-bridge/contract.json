@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "description": "KAIROS sidecar <-> hermes-plugin/kairos cross-process contract. Byte-identical mirror: src/hermes-bridge/contract.json; identity is enforced by tests on both lanes.",
   "transport": {
     "contentType": "application/json",
@@ -55,11 +55,21 @@
       "optional": ["ts"],
       "fieldTypes": {"type": "string", "sessionId": "string", "content": "string", "ts": "number"}
     },
+    "turn-end": {
+      "type": "turn-end",
+      "required": ["type", "sessionId"],
+      "optional": ["turnId", "origin", "assistantResponse", "userMessage", "ts"],
+      "fieldTypes": {"type": "string", "sessionId": "string", "turnId": "string", "origin": "string", "assistantResponse": "string", "userMessage": "string", "ts": "number"},
+      "originValues": ["reply", "outreach", "unknown"],
+      "maxTextChars": 4000,
+      "purpose": "one line per finished host turn: the assistant's reply text, so the sidecar can tell a reply from an outreach and read the reply itself"
+    },
     "agent-message": {
       "type": "agent-message",
       "required": ["type", "sessionId", "content"],
       "optional": ["ts"],
-      "fieldTypes": {"type": "string", "sessionId": "string", "content": "string", "ts": "number"}
+      "fieldTypes": {"type": "string", "sessionId": "string", "content": "string", "ts": "number"},
+      "deprecated": "superseded by turn-end (contract version 3); accepted for version mismatch only"
     }
   },
   "pidfile": {

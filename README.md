@@ -93,7 +93,7 @@ npm run report -- --data-dir DIR  # custom data dir
 ## Baseline simulation
 
 ```bash
-npm run sim                   # nine scripted weeks through the real heartbeat; exit 1 on a drift
+npm run sim                   # scripted weeks through the real heartbeat; exit 1 on a drift
 npm run sim -- --scenario G1  # one scenario
 ```
 
@@ -209,7 +209,7 @@ The `deliveryMode` setting decides who writes the proactive message:
 > The sidecar binds to `127.0.0.1` only; a token is generated automatically by default — set `token: "none"` explicitly to disable auth (**not recommended**).
 
 - The plugin's own state (emotion / HOLD queue / cooldown counters) persists under `storage.dataDir` (default `.hermes-data/`) and survives restarts.
-- **Rebuild the sidecar and the plugin together** (`npm run build`, then re-copy `hermes-plugin/kairos`). In `turn` mode hermes runs each directive as a user turn and echoes that turn back through `pre_llm_call`; the directive carries a marker line (`[kairos-proactive:…]`) and both the plugin and the sidecar drop the echo, so an outreach never reads as the user having replied. The guard only works when both sides are current (contract version 2).
+- **Rebuild the sidecar and the plugin together** (`npm run build`, then re-copy `hermes-plugin/kairos`). In `turn` mode hermes runs each directive as a user turn and echoes that turn back through `pre_llm_call`; the directive carries a marker line (`[kairos-proactive:…]`) and both the plugin and the sidecar drop the echo, so an outreach never reads as the user having replied. The guard only works when both sides are current (contract version 3). Each finished turn also reaches the sidecar as a `turn-end` carrying its `origin` (`reply`/`outreach`/`unknown`), so the sidecar can tell a reply from an outreach.
 - Full reference (routing details, verbatim mode, troubleshooting table): [`hermes-plugin/kairos/README.md`](hermes-plugin/kairos/README.md)
 
 ---
@@ -253,10 +253,11 @@ reference.
 
 Set `JEV_API_KEY` (or `CMD_API_KEY`) and `plugins.proactiveChat.decision.gate.mode: "jev"` to enable the Jev gate; see the plugin README for details.
 
-Two settings apply to every mode:
+Two settings apply to every mode, and one selects the sending policy:
 
 - `decision.gate.minIntervalMinutes` (default `15`) — how long a gate verdict is reused while the session's state is unchanged. The gate is asked again as soon as the user says something or an outreach goes out, after one interval once the state changes, and after an hour if nothing changes. `0` asks on every eligible tick. With the default, a silent week costs about 16 gate calls a day instead of one per heartbeat.
 - `timezone.user` (default: the server's own clock) — the IANA zone, such as `Asia/Shanghai`, in which quiet hours and time windows are read. Set it whenever the server does not live in the user's zone.
+- `decision.policy` (default `"score"`) — **opt-in** sending policy. `score` is unchanged and is what every number below describes. `utility-shadow` is a dry run of the feedback-driven `utility` policy: it evaluates and records what it *would* have sent to `policy-shadow.jsonl`, but delivers nothing at all (the `score` path does not run either). `utility` lets the policy decide (adaptive silence threshold from how the user answers outreach, lookahead, jitter; phase 1 has only the `resume` intent). See the plugin README for the full behavior.
 
 > Note: up to 200 characters of your last user message are sent to the gate provider (Jev, or your configured LLM in `llm` mode) and persisted in `jev-audit.jsonl` for calibration — scrub that file to erase user text.
 >
@@ -337,5 +338,7 @@ Monday 09:00 conversation. With no ladder reset (scenario A) the plugin sends
 host marking each turn (scenario B) it sends 14, one at 18:00 and one at 07:00
 each day — and the week is identical whether the user ignores every message or
 answers each one within ten minutes (scenarios F and G). Nothing in this score
-notices what the user does; see [`docs/proactive-optimization-design.md`](docs/proactive-optimization-design.md)
-for the planned fix.
+notices what the user does; the opt-in `decision.policy: "utility"` policy does
+(see [`docs/proactive-optimization-design.md`](docs/proactive-optimization-design.md)),
+and `npm run sim` scenarios U1/U2 pin it: a user who never answers gets 2
+messages in 4 weeks, one who answers every time converges to about three a day.

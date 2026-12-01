@@ -22,6 +22,16 @@ const RESOLVED_DEFAULTS = {
     quietHours: { start: '23:30', end: '07:00' },
     timeWindows: [...DEFAULT_TIME_WINDOWS],
     gate: { mode: 'score', jevThreshold: 0.6, minIntervalMinutes: 15 },
+    policy: 'score',
+    reciprocity: {
+      baseSilenceHours: 24,
+      minSilenceHours: 4,
+      maxSilenceHours: 168,
+      maxUnanswered: 2,
+      ewmaAlpha: 0.3,
+      negativeCooldownDays: 7,
+    },
+    utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 20 },
   },
   emotion: {
     decayRatePerHour: 0.1,
@@ -260,6 +270,16 @@ describe('resolveProactiveChatConfig', () => {
           noSendAfterActivityMinutes: 4,
           quietHours: { start: '22:00', end: '06:30' },
           gate: { mode: 'llm', jevThreshold: 0.55, minIntervalMinutes: 10 },
+          policy: 'utility',
+          reciprocity: {
+            baseSilenceHours: 12,
+            minSilenceHours: 2,
+            maxSilenceHours: 96,
+            maxUnanswered: 3,
+            ewmaAlpha: 0.5,
+            negativeCooldownDays: 14,
+          },
+          utility: { lookaheadMinutes: 120, margin: 0.1, jitterMinutes: 5 },
         },
         timezone: { user: 'Asia/Shanghai' },
         emotion: {
@@ -281,6 +301,20 @@ describe('resolveProactiveChatConfig', () => {
     expect(warnings).toEqual([]);
     expect(resolved.heartbeat.intervalMs).toBe(45_000);
     expect(resolved.decision.gate).toEqual({ mode: 'llm', jevThreshold: 0.55, minIntervalMinutes: 10 });
+    expect(resolved.decision.policy).toBe('utility');
+    expect(resolved.decision.reciprocity).toEqual({
+      baseSilenceHours: 12,
+      minSilenceHours: 2,
+      maxSilenceHours: 96,
+      maxUnanswered: 3,
+      ewmaAlpha: 0.5,
+      negativeCooldownDays: 14,
+    });
+    expect(resolved.decision.utility).toEqual({
+      lookaheadMinutes: 120,
+      margin: 0.1,
+      jitterMinutes: 5,
+    });
     expect(resolved.timezone).toEqual({ user: 'Asia/Shanghai' });
     expect(resolved.persistence).toEqual({ enabled: false, saveIntervalTicks: 5 });
   });
@@ -434,5 +468,56 @@ describe('resolveProactiveChatConfig', () => {
       expect(warnings.map((warning) => warning.field)).toEqual(['decision.gate.jevThreshold']);
       expect(warnings[0]?.value).toBe(value);
     }
+  });
+
+  it('resolves decision.policy and warns on an unknown value', () => {
+    expect(resolveProactiveChatConfig({ decision: { policy: 'utility-shadow' } }).decision.policy).toBe(
+      'utility-shadow',
+    );
+    const { warnings, onWarn } = collector();
+    const resolved = resolveProactiveChatConfig({ decision: { policy: 'greedy' } }, { onWarn });
+    expect(resolved.decision.policy).toBe('score');
+    expect(warnings.map((warning) => warning.field)).toEqual(['decision.policy']);
+  });
+
+  it('warns on a reciprocity ordering violation but still honors the values', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveProactiveChatConfig(
+      { decision: { reciprocity: { minSilenceHours: 48, baseSilenceHours: 6, maxSilenceHours: 12 } } },
+      { onWarn },
+    );
+    // The clamps still apply at use time, so the values themselves are kept.
+    expect(resolved.decision.reciprocity.minSilenceHours).toBe(48);
+    expect(resolved.decision.reciprocity.baseSilenceHours).toBe(6);
+    expect(warnings.map((warning) => warning.field)).toEqual(['decision.reciprocity']);
+  });
+
+  it('warns on an out-of-range reciprocity ewmaAlpha or negative cooldown', () => {
+    for (const [key, value] of [
+      ['ewmaAlpha', 0],
+      ['ewmaAlpha', 1.5],
+      ['negativeCooldownDays', -1],
+    ] as const) {
+      const { warnings, onWarn } = collector();
+      const resolved = resolveProactiveChatConfig(
+        { decision: { reciprocity: { [key]: value } } },
+        { onWarn },
+      );
+      expect(resolved.decision.reciprocity[key]).toBe(
+        key === 'ewmaAlpha' ? 0.3 : 7,
+      );
+      expect(warnings.map((warning) => warning.field)).toEqual([`decision.reciprocity.${key}`]);
+    }
+  });
+
+  it('warns on an out-of-range utility margin but keeps the other fields', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveProactiveChatConfig(
+      { decision: { utility: { margin: 5, lookaheadMinutes: 60 } } },
+      { onWarn },
+    );
+    expect(resolved.decision.utility.margin).toBe(0.05);
+    expect(resolved.decision.utility.lookaheadMinutes).toBe(60);
+    expect(warnings.map((warning) => warning.field)).toEqual(['decision.utility.margin']);
   });
 });

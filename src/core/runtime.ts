@@ -3,7 +3,7 @@ import type { EventMap } from '../core/event-bus.js';
 import { EventBus } from '../core/event-bus.js';
 import { SessionManager } from '../core/session-manager.js';
 import { JsonStore } from '../core/storage.js';
-import type { Message } from '../core/types.js';
+import type { Message, MessageMetadata } from '../core/types.js';
 import { CommandcodeJevProvider } from '../jev/commandcode.js';
 import type { JevProvider } from '../jev/types.js';
 import type { LLMProvider } from '../llm/types.js';
@@ -115,9 +115,16 @@ export class HermesRuntime {
    * The one sanctioned way to speak as the agent — plugins receive it as
    * `PluginContext.send`, hosts (the bridge) call it directly, so the
    * append-then-outbound sequence has exactly one owner.
+   *
+   * `metadata` carries optional provenance; the bridge tags each host turn end
+   * with `{origin, turnId}` so consumers can tell a reply from an outreach.
    */
-  async send(sessionId: string, content: string): Promise<Message> {
-    const message = this.sessions.appendMessage(sessionId, 'agent', content);
+  async send(
+    sessionId: string,
+    content: string,
+    metadata?: MessageMetadata,
+  ): Promise<Message> {
+    const message = this.sessions.appendMessage(sessionId, 'agent', content, metadata);
     this.eventBus.emit('message:outbound', {
       sessionId,
       content,
@@ -144,7 +151,7 @@ export class HermesRuntime {
       jev: this.#jev,
       storage: this.storage,
       config: this.config.plugins,
-      send: (sessionId, content) => this.send(sessionId, content),
+      send: (sessionId, content, metadata) => this.send(sessionId, content, metadata),
     });
     this.eventBus.emit('runtime:started', {});
   }
