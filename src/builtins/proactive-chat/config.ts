@@ -23,11 +23,15 @@ import {
   DEFAULT_INTERACTION_SOCIAL_NEED_RESET,
   DEFAULT_USER_MESSAGE_AROUSAL_BUMP,
 } from './emotion.js';
+import { DEFAULT_INTENTS, OUTREACH_INTENTS } from './intent.js';
 import { DEFAULT_PERSONA_SYSTEM_PROMPT } from './prompts.js';
 import type {
   ProactiveChatResolvedConfig,
   ProactiveDeliveryMode,
+  ProactiveDigestConfig,
   ProactiveGateMode,
+  ProactiveIntentConfig,
+  ProactiveIntentRuleConfig,
   ProactivePolicy,
   ProactiveReciprocityConfig,
   ProactiveTimeWindow,
@@ -79,6 +83,21 @@ export const DEFAULT_RECIPROCITY: ProactiveReciprocityConfig = {
   negativeCooldownDays: 7,
 };
 
+/** Default conversation-digest slice (design doc §6.2.3). */
+export const DEFAULT_DIGEST: ProactiveDigestConfig = {
+  enabled: true,
+  debounceMinutes: 4,
+  historyMessages: 12,
+  maxSummaryChars: 200,
+};
+
+/** Deep copy of the intent rule table, so the defaults can never be mutated. */
+function cloneIntents(source: ProactiveIntentConfig): ProactiveIntentConfig {
+  const out = {} as ProactiveIntentConfig;
+  for (const intent of OUTREACH_INTENTS) out[intent] = { ...source[intent] };
+  return out;
+}
+
 /** Default proactive-chat configuration (also the base for {@link resolveProactiveChatConfig}). */
 export const DEFAULT_PROACTIVE_CHAT: ProactiveChatConfig = {
   enabled: true,
@@ -96,6 +115,7 @@ export const DEFAULT_PROACTIVE_CHAT: ProactiveChatConfig = {
     policy: 'score',
     reciprocity: { ...DEFAULT_RECIPROCITY },
     utility: { ...DEFAULT_UTILITY },
+    intents: cloneIntents(DEFAULT_INTENTS),
   },
   emotion: {
     ...DEFAULT_EMOTION_DYNAMICS,
@@ -110,6 +130,7 @@ export const DEFAULT_PROACTIVE_CHAT: ProactiveChatConfig = {
   delivery: { mode: 'self' },
   outcomes: { engagementWindowHours: 24 },
   timezone: { user: '' },
+  digest: { ...DEFAULT_DIGEST },
   // Deprecated placeholders retained so direct construction stays back-compatible.
   // The kernel only ever hands resolveProactiveChatConfig the raw user slice, so
   // these can never masquerade as user-provided values at resolve time.
@@ -287,6 +308,136 @@ function userTimeZoneFrom(
     reason: 'expected a known IANA time zone such as Asia/Shanghai, or "" for server-local time; using default',
   });
   return fallback;
+}
+
+/**
+ * Resolve one intent's rule: the user's fields override the default per field,
+ * and every unusable value warns and falls back (never throws).
+ */
+function intentRuleFrom(
+  intent: keyof ProactiveIntentConfig,
+  raw: Record<string, unknown>,
+  defaults: ProactiveIntentConfig,
+  warn: ConfigWarnHandler,
+): ProactiveIntentRuleConfig {
+  const fallback = defaults[intent];
+  const label = `decision.intents.${intent}`;
+  const numberIn = (key: string, min: number): number => {
+    const value = numberField(raw, key, fallback[key as keyof ProactiveIntentRuleConfig] as number, warn, `${label}.${key}`);
+    return value >= min ? value : fallback[key as keyof ProactiveIntentRuleConfig] as number;
+  };
+  /** A probability field: usable only inside `[0, 1]`, and every rejection warns. */
+  const probabilityIn = (key: 'prior' | 'threshold'): number => {
+    const value = numberIn(key, 0);
+    const inRange = value <= 1;
+    warnIf(warn, `${label}.${key}`, value, !inRange, 'must be within [0, 1]; using default');
+    return inRange ? value : fallback[key];
+  };
+  const prior = probabilityIn('prior');
+  const threshold = probabilityIn('threshold');
+  const muteableRaw = raw['muteable'];
+  const muteable =
+    muteableRaw === undefined
+      ? fallback.muteable
+      : typeof muteableRaw === 'boolean'
+        ? muteableRaw
+        : fallback.muteable;
+  if (muteableRaw !== undefined && typeof muteableRaw !== 'boolean') {
+    warn({ field: `${label}.muteable`, value: muteableRaw, reason: 'expected a boolean; using default' });
+  }
+  return {
+    threshold,
+    dailyCap: numberIn('dailyCap', 0),
+    weeklyCap: numberIn('weeklyCap', 0),
+    expireHours: numberIn('expireHours', 0),
+    notBeforeMinutes: numberIn('notBeforeMinutes', 0),
+    muteable,
+    prior,
+  };
+}
+
+/** Resolve the whole intent table, warning once per bad field. */
+function intentsFrom(
+  raw: unknown,
+  defaults: ProactiveIntentConfig,
+  warn: ConfigWarnHandler,
+): ProactiveIntentConfig {
+  if (raw !== undefined && !isPlainObject(raw)) {
+    warn({
+      field: 'decision.intents',
+      value: raw,
+      reason: 'expected an object keyed by intent; using defaults',
+    });
+  }
+  const source = asObject(raw);
+  for (const key of Object.keys(source)) {
+    if (!(OUTREACH_INTENTS as readonly string[]).includes(key)) {
+      warn({
+        field: `decision.intents.${key}`,
+        value: source[key],
+        reason: 'unknown intent; ignored',
+      });
+    }
+  }
+  const out = {} as ProactiveIntentConfig;
+  for (const intent of OUTREACH_INTENTS) {
+    const entry = source[intent];
+    if (entry !== undefined && !isPlainObject(entry)) {
+      warn({
+        field: `decision.intents.${intent}`,
+        value: entry,
+        reason: 'expected an object; using defaults',
+      });
+    }
+    out[intent] = intentRuleFrom(intent, asObject(entry), defaults, warn);
+  }
+  return out;
+}
+
+/** Resolve the digest slice. */
+function digestFrom(
+  raw: unknown,
+  defaults: ProactiveDigestConfig,
+  warn: ConfigWarnHandler,
+): ProactiveDigestConfig {
+  if (raw !== undefined && !isPlainObject(raw)) {
+    warn({ field: 'digest', value: raw, reason: 'expected an object; using defaults' });
+  }
+  const source = asObject(raw);
+  const enabled = booleanFrom(source, 'enabled', defaults.enabled);
+  if (source['enabled'] !== undefined && typeof source['enabled'] !== 'boolean') {
+    warn({ field: 'digest.enabled', value: source['enabled'], reason: 'expected a boolean; using default' });
+  }
+  const debounceMinutes = numberField(
+    source,
+    'debounceMinutes',
+    defaults.debounceMinutes,
+    warn,
+    'digest.debounceMinutes',
+  );
+  const historyMessages = numberField(
+    source,
+    'historyMessages',
+    defaults.historyMessages,
+    warn,
+    'digest.historyMessages',
+  );
+  const maxSummaryChars = numberField(
+    source,
+    'maxSummaryChars',
+    defaults.maxSummaryChars,
+    warn,
+    'digest.maxSummaryChars',
+  );
+  warnIf(warn, 'digest.debounceMinutes', debounceMinutes, debounceMinutes < 0, 'must not be negative; using default');
+  warnIf(warn, 'digest.historyMessages', historyMessages, historyMessages < 2, 'must be at least 2; using default');
+  warnIf(warn, 'digest.maxSummaryChars', maxSummaryChars, maxSummaryChars < 20, 'must be at least 20; using default');
+  return {
+    enabled,
+    debounceMinutes: debounceMinutes >= 0 ? debounceMinutes : defaults.debounceMinutes,
+    historyMessages: historyMessages >= 2 ? Math.floor(historyMessages) : defaults.historyMessages,
+    maxSummaryChars: maxSummaryChars >= 20 ? Math.floor(maxSummaryChars) : defaults.maxSummaryChars,
+  };
 }
 
 /**
@@ -609,6 +760,13 @@ export function resolveProactiveChatConfig(
     ? engagementWindowHoursValue
     : defaults.outcomes.engagementWindowHours;
 
+  // --- intent layer and digest ---------------------------------------------
+  // `resume`'s threshold is `decision.sendThreshold`: a silence greeting has no
+  // competing candidate, so the configured send threshold is its utility bar.
+  const intents = intentsFrom(decision['intents'], defaults.decision.intents, warn);
+  intents.resume.threshold = sendThreshold;
+  const digest = digestFrom(root['digest'], defaults.digest, warn);
+
   // Semantic checks: values may still be honored, but warn loudly.
   warnIf(
     warn,
@@ -712,6 +870,7 @@ export function resolveProactiveChatConfig(
       policy,
       reciprocity,
       utility,
+      intents,
     },
     emotion: {
       decayRatePerHour: numberField(
@@ -794,5 +953,6 @@ export function resolveProactiveChatConfig(
     },
     outcomes: { engagementWindowHours },
     timezone: { user: userTimeZone },
+    digest,
   };
 }

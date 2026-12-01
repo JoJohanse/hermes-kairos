@@ -174,6 +174,22 @@ export function formatCalibrationMarkdown(
   lines.push('');
   lines.push(`Gate share (gate / total tokens): ${rate(metrics.cost.gateShare)}`);
   lines.push('');
+  if (metrics.byIntent.length > 0) {
+    lines.push('## By intent');
+    lines.push('');
+    lines.push('| Intent | Deliveries | Resolved | Engaged | Response rate | Reactions +/0/- |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
+    for (const row of metrics.byIntent) {
+      const reactions =
+        `${row.reactions.positive}/${row.reactions.neutral}/` +
+        `${row.reactions.dismissive + row.reactions.negative}`;
+      lines.push(
+        `| ${row.intent} | ${row.deliveries} | ${row.resolved} | ${row.engaged} | ` +
+          `${rate(row.responseRate)} | ${reactions} |`,
+      );
+    }
+    lines.push('');
+  }
   lines.push('## Jev token usage');
   lines.push('');
   lines.push(`Input tokens: ${metrics.tokenUsage.inputTokens}`);

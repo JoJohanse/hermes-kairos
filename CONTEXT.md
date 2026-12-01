@@ -72,9 +72,12 @@ should use these names for modules and seams, not invented synonyms.
 - **Thought** — LLM-generated proactive content (or an LLM veto via `SKIP`).
 - **Snapshot** — the plugin's persisted state (`proactive-chat.json`):
   emotion states, send timestamps, held stubs, reciprocity state and
-  `lastSeenAt` (v2; a v1 file is read as v2). Restores prune and evolve to the
-  reload clock. Dormant-session retention is not implemented — a session not
-  live at save time is dropped.
+  `lastSeenAt` (v2), plus phase 2's optional `openLoops`, `candidates`,
+  `intentPriors`, `intentSends` and `lastOutreachText`/`lastOutreachAt` in the
+  same v2 envelope (no v3; a phase-1 file loads). Restores prune and evolve to
+  the reload clock, and expired candidates/loops are pruned before saving.
+  Dormant-session retention is not implemented — a session not live at save time
+  is dropped.
 - **Policy** — which engine owns the send decision: `score` (the arithmetic
   score and its HOLD band, the default and byte-identical to the pre-policy
   plugin), `utility-shadow` (runs the utility policy and records what it would
@@ -85,9 +88,11 @@ should use these names for modules and seams, not invented synonyms.
 - **Utility policy** — the "is now the best moment I can see?" policy
   (`policy-utility.ts`): eligibility, then `U(t) = value × timeFitness ×
   rhythm × heat × sendBudget`, then a lookahead comparison that makes **wait** a
-  first-class answer. Phase 1 has only the `resume` intent, so `value` / `rhythm`
-  / `heat` are 1 and θ is `sendThreshold`; a send is additionally jittered by a
-  deterministic `[0, jitterMinutes]` delay so it does not land on a window edge.
+  first-class answer. The `resume` fallback keeps phase 1's shape (`value` /
+  `rhythm` / `heat` are 1, θ is `sendThreshold`); a candidate uses
+  `value = priority × intentPrior × freshness` and its own intent's θ. A
+  `resume` send is additionally jittered by a deterministic `[0, jitterMinutes]`
+  delay so it does not land on a window edge.
 - **Three clocks** — `lastUserMessageAt` (user absence), `lastAgentReplyAt`
   (last non-outreach agent message: turn end) and `lastOutreachAt` (send log:
   fatigue), read by `readClocks` in `clocks.ts`. Only the `utility` policy
@@ -111,5 +116,36 @@ should use these names for modules and seams, not invented synonyms.
   would have banded at the same moment, so one file shows where the two
   policies disagree. A dry run of `utility`, not "production plus logging".
 - **Candidate** — a proposed outreach with intent, evidence and a validity
-  window. **Phase 2 only**: phase 1's `utility` policy has just the `resume`
-  intent and no candidate selection, ranking, rhythm or heat.
+  window (`candidates.ts`). Phase 2. Ranked deterministically by
+  `priority × intentPrior × freshness` (ties by earlier expiry, then id), and
+  filtered so a candidate whose value ceiling is under its own θ can never hold
+  the session. Lifecycle: `proposed → eligible → deferred → sent → resolved`,
+  with `dropped` for expiry or three gate `silent`s; the `resolved` **line**
+  retires it, not the reaction label.
+- **Digest** — one LLM call per finished conversation segment (`digest.ts`),
+  debounced after a `turn-end` with `origin: reply` and run before the session
+  loop, never inside `tick`. It proposes open loops and candidates, labels the
+  previous outreach and reads the tone. `parseDigest` drops any item whose
+  evidence cites an id that was not in that call's input.
+- **Open loop** — an unfinished matter the digest found (a promise, an
+  unanswered question, a plan, something pending on the user). It is *why* a
+  `followup` candidate exists and carries a trigger and a deadline.
+- **Intent** — what an outreach is for: `followup`, `fulfillment`, `event`,
+  `care`, `share`, or the `resume` fallback. Each has its own θ, daily/weekly
+  cap, lifetime, muteability and response prior (`decision.intents`).
+- **Intent prior** — per session per intent, how often this user answers *this
+  kind* of outreach. It multiplies into the candidate's value, so an intent the
+  user keeps ignoring sinks without silencing the others.
+- **Brief** — the delegate directive for one outreach: intent, reason, at most
+  two grounded evidence quotes, constraints, a tone line, and "do not repeat
+  your last outreach". The `resume` shape is a compatibility surface (the frozen
+  `plugin.test.ts` asserts it), reproduced verbatim.
+- **Reaction label** — the digest's read on how the last outreach landed
+  (`positive` / `neutral` / `dismissive` / `negative`), written as an
+  `annotated` outcome line carrying only ids, the label and a timestamp. It
+  re-targets the reciprocity average; `negative` starts the mute and lowers that
+  intent's prior.
+- **Per-intent quota** — a hard ceiling on sends of one intent per day/week,
+  layered *under* `maxPerHour`/`maxPerDay`. Its sent timestamps persist
+  (`intentSends`), because an in-memory-only log would reset every quota on
+  restart.

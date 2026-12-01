@@ -24,6 +24,8 @@ import {
   EmotionStore,
 } from '../builtins/proactive-chat/emotion.js';
 import { Heartbeat } from '../builtins/proactive-chat/heartbeat.js';
+import { CandidateStore, IntentSendLog } from '../builtins/proactive-chat/candidates.js';
+import { IntentPriorStore, candidateWindow } from '../builtins/proactive-chat/intent.js';
 import { DelayedQueue } from '../builtins/proactive-chat/delayed-queue.js';
 import { GATE_SYSTEM_PROMPT } from '../builtins/proactive-chat/prompts.js';
 import { resolveProactiveChatConfig } from '../builtins/proactive-chat/config.js';
@@ -73,15 +75,46 @@ export interface SimOptions {
    * `utility` runs the adaptive-silence policy of phase 1.
    */
   policy?: ProactivePolicy;
+  /**
+   * Phase 2: scripted candidates the digest would have produced, keyed by the
+   * send number they should precede (1 = before the first send). Each entry is a
+   * candidate intent with its offsets; the scenario's script stands in for the
+   * digest, since `runSimulation` drives `Heartbeat` directly and never calls a
+   * model.
+   */
+  candidateScript?: SimCandidateScript;
   /** Extra raw config slice, merged over the scenario's defaults. */
   configOverrides?: Record<string, unknown>;
 }
+
+/** One scripted candidate for {@link SimOptions.candidateScript}. */
+export interface ScriptedCandidate {
+  intent: 'followup' | 'fulfillment' | 'event' | 'care' | 'share';
+  reason: string;
+  /** Offset from the scenario start at which the candidate becomes due. */
+  notBeforeMinutes: number;
+  expireMinutes: number;
+  priority: number;
+  /** Offset from the scenario start at which the digest would have proposed it. */
+  createdAfterMinutes: number;
+}
+
+/**
+ * How the scripted digest behaves. A list of candidates, or a function of the
+ * send number so a scenario can propose one after each outreach.
+ */
+export type SimCandidateScript = readonly ScriptedCandidate[];
+
+/** A reaction label the scripted digest attaches to a resolution, in order. */
+export type SimReactionScript = readonly ('positive' | 'neutral' | 'dismissive' | 'negative')[];
 
 /** What a simulation produced. */
 export interface SimResult {
   sends: number;
   /** Every send as `Day HH:MM` (UTC). */
   sendTimes: string[];
+  /** Each send's intent, in order, so a baseline can pin what was sent. */
+  sendIntents: string[];
   firstSend: string | undefined;
   /** Gate judgments actually made (calls to the gate). */
   gateCalls: number;
@@ -89,6 +122,8 @@ export interface SimResult {
   llmCalls: number;
   heldEvents: number;
   maxQueue: number;
+  /** Sends whose intent was not the `resume` fallback. */
+  candidateSends: number;
 }
 
 /** The numbers a scenario must reproduce. */
@@ -105,6 +140,10 @@ export interface SimExpectation {
    * distinguishes "ignored", "answered" and "answered late".
    */
   heldEvents?: number;
+  /** Phase 2: how many sends came from a candidate rather than `resume`. */
+  candidateSends?: number;
+  /** Phase 2: the intent of every send, in order. */
+  sendIntents?: readonly string[];
 }
 
 /** A named, scripted week. */
@@ -134,15 +173,21 @@ function timestamp(at: number): string {
  */
 export async function runSimulation(startAt: number, options: SimOptions): Promise<SimResult> {
   let now = startAt;
+  // Decision is assembled once and merged key by key: the previous spread of
+  // three separate `{ decision: ... }` objects meant the last one silently
+  // discarded the others (`gate` lost `policy`, `configOverrides` lost both).
+  const overrides = options.configOverrides ?? {};
+  const decisionOverride = (overrides['decision'] ?? {}) as Record<string, unknown>;
   const config = resolveProactiveChatConfig({
     timezone: { user: 'UTC' },
     heartbeat: { intervalMs: options.intervalMs },
     delivery: { mode: options.deliveryMode },
-    ...(options.gate === undefined
-      ? {}
-      : { decision: { gate: { mode: 'llm', jevThreshold: 0.4 } } }),
-    ...(options.policy === undefined ? {} : { decision: { policy: options.policy } }),
-    ...options.configOverrides,
+    ...overrides,
+    decision: {
+      ...(options.gate === undefined ? {} : { gate: { mode: 'llm', jevThreshold: 0.4 } }),
+      ...(options.policy === undefined ? {} : { policy: options.policy }),
+      ...decisionOverride,
+    },
   }) as ProactiveChatResolvedConfig;
 
   const emotion = new EmotionStore({ now: () => now, config: config.emotion });
@@ -163,11 +208,13 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
   const result: SimResult = {
     sends: 0,
     sendTimes: [],
+    sendIntents: [],
     firstSend: undefined,
     gateCalls: 0,
     llmCalls: 0,
     heldEvents: 0,
     maxQueue: 0,
+    candidateSends: 0,
   };
 
   // Reciprocity is driven by the outcome stream: a delivery stays open until the
@@ -183,6 +230,44 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
   };
   /** Deliveries awaiting an answer, oldest first. */
   const openDeliveries: number[] = [];
+
+  // Phase 2: the scripted digest's candidates. `runSimulation` drives the
+  // `Heartbeat` directly and never calls a model, so the script stands in for
+  // what `parseDigest` would have accepted — same intents, offsets and windows.
+  const candidateStore = new CandidateStore();
+  const intentPriors = new IntentPriorStore();
+  const intentSends = new IntentSendLog();
+  const scriptedCandidates = options.candidateScript ?? [];
+  /** The indices of scripted candidates already proposed. */
+  const proposed = new Set<number>();
+  const proposeDue = (at: number): void => {
+    for (const [index, script] of scriptedCandidates.entries()) {
+      if (proposed.has(index)) continue;
+      if (at < startAt + script.createdAfterMinutes * MINUTE) continue;
+      proposed.add(index);
+      const notBefore = startAt + script.notBeforeMinutes * MINUTE;
+      const window = candidateWindow(
+        at,
+        config.decision.intents[script.intent],
+        script.notBeforeMinutes,
+        script.expireMinutes,
+      );
+      candidateStore.add(session.id, [
+        {
+          id: `sim-${index + 1}`,
+          sessionId: session.id,
+          intent: script.intent,
+          reason: script.reason,
+          evidence: [`u${startAt}`],
+          createdAt: at,
+          notBefore: Math.max(window.notBefore, notBefore),
+          expireAt: window.expireAt,
+          priority: script.priority,
+          state: 'proposed',
+        },
+      ]);
+    }
+  };
 
   /** Record a resolution, exactly as the plugin's `applyResolution` would. */
   const resolve = (deliveredAt: number, engaged: boolean, at: number): void => {
@@ -237,6 +322,9 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
   };
   userMessage(startAt);
 
+  /** The intent of the delivery just recorded, read by the send hook above. */
+  let lastDeliveredIntent: string = 'resume';
+
   const heartbeat = new Heartbeat({
     config,
     now: () => now,
@@ -264,11 +352,33 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
       get: (sessionId) => reciprocity.get(sessionId),
       set: (sessionId, state) => reciprocity.set(sessionId, state),
     },
+    // Phase 2: the candidate store, its priors and the per-intent send log. The
+    // scripted digest `proposeDue`s candidates before each tick below.
+    candidates: {
+      select: (sessionId, priors, atMs, thresholds, blocked) =>
+        candidateStore.select(sessionId, priors, atMs, thresholds, blocked),
+      applyGateAnswer: (sessionId, id, answer, atMs, baseIntervalMs) =>
+        candidateStore.applyGateAnswer(sessionId, id, answer, atMs, baseIntervalMs),
+      markSent: (sessionId, id) => candidateStore.markSent(sessionId, id),
+      markResolved: (sessionId) => candidateStore.markResolved(sessionId),
+      prune: (atMs) => candidateStore.prune(atMs),
+    },
+    intentPriors: {
+      get: (sessionId, intent, fallback) => intentPriors.get(sessionId, intent, fallback),
+      update: (sessionId, intent, target, fallbackPrior, alpha) =>
+        intentPriors.update(sessionId, intent, target, fallbackPrior, alpha),
+      all: (sessionId) => intentPriors.all(sessionId),
+    },
+    intentSends: {
+      counts: (sessionId, intent, atMs) => intentSends.counts(sessionId, intent, atMs),
+      record: (sessionId, intent, atMs) => intentSends.record(sessionId, intent, atMs),
+    },
     // The pipeline's view of the outcome stream: record, sweep, and answer
     // "is one still open?", which is what withholds a second greeting.
     outcomes: {
       recordDelivered: (event) => {
         openDeliveries.push(event.deliveredAt);
+        lastDeliveredIntent = event.intent ?? 'resume';
       },
       sweep: (at) => {
         sweep(at);
@@ -296,6 +406,10 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
         result.sends += 1;
         result.sendTimes.push(timestamp(now));
         result.firstSend ??= timestamp(now);
+        // The intent rides the event now, so no side channel is needed.
+        const intent = (payload as { intent?: string }).intent ?? 'resume';
+        result.sendIntents.push(intent);
+        if (intent !== 'resume') result.candidateSends += 1;
         // The `delivered` line is written through `outcomes.recordDelivered`.
         if (options.activityEchoMs !== undefined) echoes.push(now + options.activityEchoMs);
         if (options.replyAfterOutreachMs !== undefined) replies.push(now + options.replyAfterOutreachMs);
@@ -315,6 +429,9 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
   };
   for (now = startAt; now <= end; now += options.intervalMs) {
     sweep(now);
+    // The scripted digest proposes before the tick that could act on it, the
+    // same ordering the plugin uses (digests run before the session loop).
+    proposeDue(now);
     // Host activity first: it only moves the silence clock.
     for (let event = due(echoes); event !== undefined; event = due(echoes)) {
       session.lastActivityAt = event;
@@ -436,6 +553,121 @@ export const SIM_SCENARIOS: readonly SimScenario[] = [
     // and 19:2x, not at a window edge.
     expected: { sends: 37, firstSend: 'Tue 09:10' },
   },
+  // Phase 2: the candidate layer. The scripted digest stands in for the model,
+  // so these pin the *policy* — which candidate wins, and that a candidate send
+  // is attributed to its intent — not the digest's own wording.
+  {
+    id: 'C1',
+    description: 'utility + one due followup candidate; the user never answers; 1 week',
+    startAt: monday(9),
+    options: {
+      days: WEEK,
+      intervalMs: 5 * MINUTE,
+      deliveryMode: 'delegate',
+      policy: 'utility',
+      candidateScript: [
+        {
+          intent: 'followup',
+          reason: 'They promised a draft.',
+          createdAfterMinutes: 0,
+          notBeforeMinutes: 0,
+          expireMinutes: 48 * 60,
+          priority: 1,
+        },
+      ],
+      configOverrides: {
+        // A month of silence keeps `resume` out of the way entirely, so every
+        // send below is the candidate's.
+        decision: {
+          reciprocity: { baseSilenceHours: 720, minSilenceHours: 720, maxSilenceHours: 720 },
+        },
+      },
+    },
+    // The candidate clears its intent's bar inside the first 0.8 window at the
+    // first tick after it is proposed (Mon 09:05) and is sent once; nothing
+    // follows it, because a sent candidate is retired and the scripted digest
+    // has no replacement.
+    expected: { sends: 1, firstSend: 'Mon 09:05', candidateSends: 1, sendIntents: ['followup'] },
+  },
+  {
+    id: 'C2',
+    description: 'utility + a care candidate and a followup candidate, same window; 1 week',
+    startAt: monday(9),
+    options: {
+      days: WEEK,
+      intervalMs: 5 * MINUTE,
+      deliveryMode: 'delegate',
+      policy: 'utility',
+      candidateScript: [
+        {
+          intent: 'followup',
+          reason: 'They promised a draft.',
+          createdAfterMinutes: 0,
+          notBeforeMinutes: 0,
+          expireMinutes: 48 * 60,
+          priority: 1,
+        },
+        {
+          intent: 'care',
+          reason: 'They sounded stressed.',
+          createdAfterMinutes: 0,
+          notBeforeMinutes: 0,
+          expireMinutes: 48 * 60,
+          // Equal priority on purpose: the ranking must then fall back to the
+          // intent prior. `care`'s 0.5 × 1.0 = 0.5 puts it at its θ (0.45), so it
+          // *is* reachable — this is a pure ranking scenario now: followup
+          // (1 × 0.8 = 0.8) wins and care stays queued.
+          priority: 1,
+        },
+      ],
+      configOverrides: {
+        decision: {
+          reciprocity: { baseSilenceHours: 720, minSilenceHours: 720, maxSilenceHours: 720 },
+        },
+      },
+    },
+    // Ranking is deterministic: care (1.0 × 0.5 prior = 0.5) and followup
+    // (1.0 × 0.8 prior = 0.8) share a priority, so the followup wins on value and
+    // goes out first; the care candidate follows on a later tick. The order in
+    // `sendIntents` is what pins the ranking.
+    expected: {
+      sends: 2,
+      firstSend: 'Mon 09:05',
+      candidateSends: 2,
+      sendIntents: ['followup', 'care'],
+    },
+  },
+  {
+    id: 'C3',
+    description: 'utility + one care candidate, whose cold-start prior sits just above its θ',
+    startAt: monday(9),
+    options: {
+      days: WEEK,
+      intervalMs: 5 * MINUTE,
+      deliveryMode: 'delegate',
+      policy: 'utility',
+      candidateScript: [
+        {
+          intent: 'care',
+          reason: 'They sounded stressed.',
+          createdAfterMinutes: 0,
+          notBeforeMinutes: 0,
+          expireMinutes: 24 * 60,
+          priority: 1,
+        },
+      ],
+      configOverrides: {
+        decision: {
+          reciprocity: { baseSilenceHours: 720, minSilenceHours: 720, maxSilenceHours: 720 },
+        },
+      },
+    },
+    // `care` θ is 0.45 against a 0.5 cold-start prior: value 0.5 clears it, so the
+    // intent can fire once before any feedback exists. If θ sat above the prior
+    // (as the design doc's 0.7 did) the intent would be dead forever — its prior
+    // only moves on a *send* of that intent.
+    expected: { sends: 1, firstSend: 'Mon 09:05', candidateSends: 1, sendIntents: ['care'] },
+  },
 ];
 
 /** One scenario's outcome against its expectation. */
@@ -481,6 +713,16 @@ export function checkScenario(scenario: SimScenario, result: SimResult): string[
   }
   if (expected.heldEvents !== undefined && result.heldEvents !== expected.heldEvents) {
     problems.push(`held events: expected ${expected.heldEvents}, got ${result.heldEvents}`);
+  }
+  if (expected.candidateSends !== undefined && result.candidateSends !== expected.candidateSends) {
+    problems.push(
+      `candidate sends: expected ${expected.candidateSends}, got ${result.candidateSends}`,
+    );
+  }
+  if (expected.sendIntents !== undefined) {
+    const actual = result.sendIntents.join(',');
+    const wanted = expected.sendIntents.join(',');
+    if (actual !== wanted) problems.push(`send intents: expected [${wanted}], got [${actual}]`);
   }
   return problems;
 }

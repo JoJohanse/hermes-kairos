@@ -30,11 +30,17 @@ what to say.
 | Gate modes (`score` / `jev` / `llm`) | done |
 | Gate memory (a verdict is reused while the state is unchanged) | done |
 | Sending policies (`score` / `utility-shadow` / `utility`) | done (phase 1: `utility` only has `resume`) |
+| Conversation digest (`digest.ts`) | done (phase 2) |
+| Candidates + open loops (`candidates.ts`, `intent.ts`) | done (phase 2) |
+| Intent rules, quotas and priors | done (phase 2) |
+| Outreach brief (`brief.ts`) | done (phase 2) |
+| Reaction labels (`annotated` outcome line) | done (phase 2) |
+| Per-intent calibration report | done (phase 2) |
 | Three conversation clocks (`clocks.ts`) | done |
 | Reciprocity + adaptive silence threshold (`reciprocity.ts`) | done |
 | Utility policy with lookahead and jitter (`policy-utility.ts`) | done |
 | Shadow stream (`policy-shadow.jsonl`) | done |
-| Snapshot v2 + v1 migration | done (dormant-session retention deferred) |
+| Snapshot v2 + v1 migration | done (phase 2 fields are optional in the same v2 envelope; dormant-session retention deferred) |
 | Message provenance (`Message.metadata`, bridge `turn-end`) | done |
 | Outcome feedback stream (`jev-outcomes.jsonl`) | done |
 | Calibration report (`npm run report`) | done |
@@ -247,8 +253,8 @@ silenceThreshold = clamp(baseSilenceHours × factor × 2^unansweredStreak,
 
 An `engaged` outcome teaches a latency-weighted target (`1 − latency/window`,
 so a minute ≈ 1 and the window edge ≈ 0); `ignored` teaches 0 and extends the
-streak; `negative` (still a reserved class with no automatic source) also sets
-`mutedUntil`.
+streak; `negative` — now produced automatically by the digest's reaction label
+— teaches 0 and sets `mutedUntil`.
 
 **Lookahead** compares the current moment with every 15-minute step up to
 `decision.utility.lookaheadMinutes` (180). If a future moment is better by more
@@ -430,8 +436,10 @@ tick lazily resolves deliveries older than `outcomes.engagementWindowHours`
 (default 24) as `ignored` (at most 10 per sweep). Each resolution emits
 `outcome:resolved`. The stream is append-only, never part of the
 `proactive-chat.json` snapshot, and contains **no message text** — ids,
-timestamps and probabilities only. `'negative'` is a reserved future class (a
-manual/hermes-command annotation) that the plugin never auto-detects.
+timestamps, labels and probabilities only. `'negative'` used to be a reserved
+class with no producer; phase 2's `annotated` line (a reaction label from the
+digest) is now its automatic source, and the reserved value can still be set
+manually.
 
 A delivery whose configured gate failed and fell back to the legacy score
 banding still records that configured mode (`jev`/`llm`) plus `gateFailed: true`
@@ -499,17 +507,33 @@ Snapshot shape (version 2):
       "sends": [1700000000000],          // proactive send timestamps
       "queue": [ /* HeldStub[] */ ],     // only the score policy fills this
       "reciprocity": { "engageEwma": 0.5, "unansweredStreak": 0, "resolvedCount": 0, "mutedUntil": null },
-      "lastSeenAt": 1700000000000
+      "lastSeenAt": 1700000000000,
+      // Phase 2, all optional (a phase-1 file has none of them and still loads):
+      "openLoops": [ /* { kind, summary, evidence, trigger?, deadlineAt? } */ ],
+      "candidates": [ /* { id, intent, reason, evidence, notBefore, expireAt, priority, state, … } */ ],
+      "intentPriors": { "followup": 0.72 },
+      "intentSends": [ { "at": 1700000000000, "intent": "followup" } ],
+      "lastOutreachText": "…",
+      "lastOutreachAt": 1700000000000
     }
   }
 }
 ```
 
+**What reaches disk, and how it is bounded.** The only free text persisted is
+`openLoops[].summary` / `trigger.condition`, `candidates[].reason` (each capped
+at `digest.maxSummaryChars`, 200) and `lastOutreachText` (capped at
+`LAST_OUTREACH_TEXT_MAX_CHARS`, 200); `evidence` holds message ids only. User
+and host message text never reaches the snapshot or the outcome stream, and the
+`annotated` outcome line carries an id, a label and a timestamp — nothing else.
+
 Semantics:
 
 - **What is restored**: every session's emotion, held HOLD stubs, send
-  timestamps and reciprocity state. Emotions are **evolved forward** by the
-  wall-clock gap (`now - savedAt`), so time spent down still counts.
+  timestamps, reciprocity state and every phase-2 field. Emotions are **evolved
+  forward** by the wall-clock gap (`now - savedAt`), so time spent down still
+  counts. `intentSends` is restored because the per-intent quotas are hard
+  ceilings: an in-memory-only log would reset them on every restart.
 - **v1 migration**: a `version: 1` file is read as v2. `emotion`, `sends` and
   `queue` carry over untouched and `reciprocity` starts at the cold-start state.
   (`lastSeenAt` is written on the next save; the restore path does not stamp it —
@@ -553,12 +577,13 @@ to restore.
 | Topic | Payload |
 | --- | --- |
 | `message:appended` (consumed) | `{ message }` — kernel event, drives interaction coupling |
-| `proactive:thought` | `{ sessionId, content, score, breakdown, stimuli, timestamp }` |
-| `proactive:delegate` | `{ sessionId, directive, score, breakdown }` (delivery mode `delegate`: emitted instead of `proactive:thought`) |
+| `proactive:thought` | `{ sessionId, content, score, breakdown, stimuli, timestamp, intent?, candidateId? }` |
+| `proactive:delegate` | `{ sessionId, directive, score, breakdown, intent?, candidateId? }` (delivery mode `delegate`: emitted instead of `proactive:thought`) |
 | `proactive:held` | `{ sessionId, score, breakdown, queueSize, accepted }` (no `content`: HOLD stubs are queued before generation) |
 | `proactive:skipped` | `{ sessionId, reason }` |
 | `jev:error` | `{ sessionId, reason, source: 'jev' \| 'llm' }` |
 | `outcome:resolved` | `{ sessionId, outcome: 'engaged' \| 'ignored' \| 'negative', latencyMs }` |
+| `outcome:annotated` | `{ sessionId, reaction: 'positive' \| 'neutral' \| 'dismissive' \| 'negative', refDeliveredAt, latencyMs, intent }` |
 
 `stimuli` is the list of transcript message ids fed to the model (provenance).
 
@@ -665,7 +690,11 @@ still apply at use time).
 | `policy-utility.ts` | The `utility` policy: eligibility, lookahead, jitter, `UtilityDecision` (pure) |
 | `policy-shadow.ts` | `utility-shadow` would-send stream (`policy-shadow.jsonl`, rotating) |
 | `gate-memo.ts` | Per-session memory of the last gate judgment: state fingerprint, interval, reused verdict (pure) |
-| `delegate.ts` | Delegate-mode directive template (pure) |
+| `delegate.ts` | Phase-1 delegate directive template (pure; still used by `score`) |
+| `digest.ts` | Conversation digest: scheduler, prompt, strict-JSON parser with the evidence gate (pure) |
+| `intent.ts` | Intent rules/priors, candidate value and ranking, gate back-off (pure) + the prior store |
+| `candidates.ts` | Candidate and open-loop stores, per-intent send log (in-memory, plain-data snapshot shape) |
+| `brief.ts` | Outreach brief: intent, reason, grounded evidence, tone — plus the `resume` compatibility shape |
 | `delayed-queue.ts` | Per-session HOLD stub queue with re-score/expiry/eviction/restore |
 | `jev-audit.ts` | Append-only JSONL audit log for gate judgments (rotating) |
 | `jsonl-log.ts` | Shared append/rotate/read JSONL primitive used by the audit + outcome + shadow streams |
@@ -679,6 +708,35 @@ still apply at use time).
 Deterministic modules (`decision`, `emotion`, `delayed-queue`, `gate-memo`,
 `clocks`, `reciprocity`, `policy-utility`) never import runtime singletons —
 all state and clocks are passed in.
+
+## Phase 2: the digest and the candidate layer
+
+The digest is the content signal: after a host turn finishes (`turn-end` with
+`origin: reply`), the plugin debounces and then asks the model — once per
+conversation segment — for open loops, candidates, a reaction label and a tone
+read. It runs in `#runDueDigests` **before** the session loop, so
+`Heartbeat.tick`'s "a vetoed tick spends zero LLM calls" is untouched.
+
+`parseDigest` is the whole safety story: an item whose `evidence` cites an id
+that was not in that call's input is dropped (and only that item — a grounded
+neighbour survives), `resume` is not a valid candidate intent, over-long text is
+truncated rather than dropped, and a non-JSON reply yields no candidates at all.
+
+In `#tickUtility` a candidate outranks the `resume` fallback. Selection is
+deterministic (`priority × intentPrior × freshness`, ties by earlier expiry then
+id) and **excludes candidates whose value ceiling is below their own θ**:
+`value` is the ceiling because `timeFitness` and `sendBudget` are at most 1, and
+without that filter a high-priority but unreachable candidate wins every tick,
+returns `wait` every tick, and starves everything behind it. The brief names the
+intent, the reason and the evidence; the delivery records the intent on the
+outcome stream; the digest later labels how it landed (`annotated`, ids and
+labels only), which re-targets the reciprocity average and, for a `negative`,
+starts the mute.
+
+Two phase-1 behaviours deliberately do **not** carry over to candidates: they do
+not wait for the adaptive silence threshold (the user asked for this), and
+`outreach_pending` does not block them (a grounded follow-up is not a second
+greeting; the intent quota bounds it).
 
 ## Wiring notes
 

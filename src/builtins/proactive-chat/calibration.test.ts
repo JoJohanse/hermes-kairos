@@ -74,6 +74,7 @@ describe('buildCalibration', () => {
         otherTokens: 0,
         gateShare: 0,
       },
+      byIntent: [],
     });
   });
 
@@ -288,5 +289,71 @@ describe('buildCalibration', () => {
     // The probability a reused verdict carries still calibrates its delivery.
     expect(metrics.coverage).toBe(1);
     expect(metrics.brier).toBeCloseTo(0.25, 10); // (0.5 - 1)^2
+  });
+});
+
+describe('buildCalibration: per intent (phase 2)', () => {
+  const deliveredWithIntent = (
+    sessionId: string,
+    at: number,
+    intent?: string,
+  ): CalibrationOutcomeLine => ({
+    type: 'delivered',
+    sessionId,
+    deliveredAt: at,
+    gateMode: 'score',
+    ...(intent === undefined ? {} : { intent }),
+  });
+
+  it('attributes resolutions and reaction labels to the delivery\'s intent', () => {
+    const outcomes: CalibrationOutcomeLine[] = [
+      deliveredWithIntent('s1', 1_000, 'followup'),
+      resolvedLine('s1', 1_000, 'engaged'),
+      { type: 'annotated', sessionId: 's1', refDeliveredAt: 1_000, reaction: 'positive', at: 2_000 },
+      deliveredWithIntent('s1', 5_000, 'care'),
+      resolvedLine('s1', 5_000, 'ignored'),
+      { type: 'annotated', sessionId: 's1', refDeliveredAt: 5_000, reaction: 'negative', at: 6_000 },
+    ];
+    const metrics = buildCalibration([], outcomes);
+
+    const followup = metrics.byIntent.find((row) => row.intent === 'followup');
+    expect(followup).toMatchObject({ deliveries: 1, resolved: 1, engaged: 1, responseRate: 1 });
+    expect(followup?.reactions.positive).toBe(1);
+
+    const care = metrics.byIntent.find((row) => row.intent === 'care');
+    expect(care).toMatchObject({ deliveries: 1, resolved: 1, engaged: 0, responseRate: 0 });
+    expect(care?.reactions.negative).toBe(1);
+  });
+
+  it('reports a phase-1 delivery with no intent as resume', () => {
+    const outcomes: CalibrationOutcomeLine[] = [
+      deliveredWithIntent('s1', 1_000),
+      resolvedLine('s1', 1_000, 'engaged'),
+    ];
+    const metrics = buildCalibration([], outcomes);
+    expect(metrics.byIntent).toEqual([
+      {
+        intent: 'resume',
+        deliveries: 1,
+        resolved: 1,
+        engaged: 1,
+        ignored: 0,
+        responseRate: 1,
+        reactions: { positive: 0, neutral: 0, dismissive: 0, negative: 0 },
+      },
+    ]);
+  });
+
+  it('orders intents by the fixed list, unknown ones last', () => {
+    const outcomes: CalibrationOutcomeLine[] = [
+      deliveredWithIntent('s1', 1, 'mystery'),
+      deliveredWithIntent('s1', 2, 'resume'),
+      deliveredWithIntent('s1', 3, 'care'),
+    ];
+    expect(buildCalibration([], outcomes).byIntent.map((row) => row.intent)).toEqual([
+      'care',
+      'resume',
+      'mystery',
+    ]);
   });
 });

@@ -300,3 +300,63 @@ describe('OutcomeTracker', () => {
     );
   });
 });
+
+describe('OutcomeTracker: reaction annotation (phase 2)', () => {
+  it('queues a resolved delivery for labelling and reports its intent back', () => {
+    const sink = new RecordingSink();
+    const seen: Array<{ reaction: string; intent: string; latencyMs: number }> = [];
+    const tracker = new OutcomeTracker({
+      sink,
+      engagementWindowMs: 1_000,
+      now: () => 2_000,
+      emit: () => {},
+      emitAnnotated: (payload) => seen.push(payload),
+    });
+    tracker.recordDelivered({ ...delivered('s1', 0), intent: 'followup' });
+    tracker.resolveOnUserMessage('s1');
+
+    expect(tracker.annotationTarget('s1')).toMatchObject({ intent: 'followup' });
+
+    tracker.annotate('s1', 0, 'positive');
+    expect(seen).toMatchObject([{ reaction: 'positive', intent: 'followup' }]);
+    expect(sink.events.at(-1)).toMatchObject({
+      type: 'annotated',
+      sessionId: 's1',
+      refDeliveredAt: 0,
+      reaction: 'positive',
+      at: 2_000,
+    });
+    // Closed: nothing is left waiting, and a retried digest cannot re-label it.
+    expect(tracker.annotationTarget('s1')).toBeUndefined();
+    tracker.annotate('s1', 0, 'negative');
+    expect(seen).toHaveLength(1);
+  });
+
+  it('defaults the intent to resume for a phase-1 delivery with no intent', () => {
+    const sink = new RecordingSink();
+    const tracker = new OutcomeTracker({
+      sink,
+      engagementWindowMs: 1_000,
+      now: () => 12_000,
+      emit: () => {},
+      emitAnnotated: () => {},
+    });
+    tracker.recordDelivered(delivered('s1', 0));
+    tracker.sweep(12_000);
+    expect(tracker.annotationTarget('s1')?.intent).toBe('resume');
+  });
+
+  it('does not queue a delivery it already saw annotated on disk', () => {
+    const sink = new RecordingSink();
+    const tracker = new OutcomeTracker({
+      sink,
+      engagementWindowMs: 1_000,
+      now: () => 2_000,
+      emit: () => {},
+      initialAnnotated: [{ type: 'annotated', sessionId: 's1', refDeliveredAt: 0, reaction: 'neutral', at: 1 }],
+    });
+    tracker.recordDelivered(delivered('s1', 0));
+    tracker.resolveOnUserMessage('s1');
+    expect(tracker.annotationTarget('s1')).toBeUndefined();
+  });
+});

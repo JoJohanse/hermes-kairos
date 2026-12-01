@@ -40,6 +40,26 @@ export interface CalibrationOutcomeLine {
   pInitiate?: number;
   outcome?: string;
   latencyMs?: number;
+  /** The intent that produced the delivery (phase 2); absent means `resume`. */
+  intent?: string;
+  candidateId?: string;
+  /** The digest's reaction label on an `annotated` line. */
+  reaction?: string;
+  /** When an `annotated` line's label was recorded. */
+  at?: number;
+}
+
+/** Per-intent response and reaction figures (design doc §6.6). */
+export interface CalibrationIntentStats {
+  intent: string;
+  deliveries: number;
+  resolved: number;
+  engaged: number;
+  ignored: number;
+  /** `engaged / resolved`, or 0 when nothing was resolved. */
+  responseRate: number;
+  /** Reaction labels, by label, for deliveries of this intent. */
+  reactions: { positive: number; neutral: number; dismissive: number; negative: number };
 }
 
 /** One reliability bin. */
@@ -106,6 +126,12 @@ export interface CalibrationMetrics {
   tokenUsage: { inputTokens: number; outputTokens: number };
   /** Per-mode cost breakdown (gate calls/tokens, other tokens, deliveries). */
   cost: CalibrationCost;
+  /**
+   * Per-intent response rates and reaction counts (phase 2). Empty when no line
+   * carried an intent — every phase-1 delivery is implicitly `resume`, so a
+   * phase-1 stream reports one `resume` row rather than nothing.
+   */
+  byIntent: CalibrationIntentStats[];
 }
 
 /** Options for {@link buildCalibration}. */
@@ -261,6 +287,7 @@ export function buildCalibration(
   }
 
   const cost = buildCost(auditLines, byGateMode);
+  const byIntent = buildIntentStats(delivered, resolved, outcomeLines);
 
   return {
     judgments: auditLines.filter((line) => line.memoHit !== true).length,
@@ -277,7 +304,91 @@ export function buildCalibration(
     coverage: resolved.length > 0 ? total / resolved.length : 0,
     tokenUsage,
     cost,
+    byIntent,
   };
+}
+
+/**
+ * Group deliveries, resolutions and reaction labels by intent.
+ *
+ * The join key is `(sessionId, deliveredAt)` from a `delivered` line to its
+ * `resolved` and `annotated` lines — the same key the rest of this module uses,
+ * so a stream that already calibrates per mode calibrates per intent for free.
+ * A phase-1 line carries no `intent`, and is reported as `resume`: that is what
+ * it was.
+ */
+function buildIntentStats(
+  delivered: readonly CalibrationOutcomeLine[],
+  resolved: readonly CalibrationOutcomeLine[],
+  allLines: readonly CalibrationOutcomeLine[],
+): CalibrationIntentStats[] {
+  const rows = new Map<string, CalibrationIntentStats>();
+  const rowFor = (intent: string): CalibrationIntentStats => {
+    let row = rows.get(intent);
+    if (row === undefined) {
+      row = {
+        intent,
+        deliveries: 0,
+        resolved: 0,
+        engaged: 0,
+        ignored: 0,
+        responseRate: 0,
+        reactions: { positive: 0, neutral: 0, dismissive: 0, negative: 0 },
+      };
+      rows.set(intent, row);
+    }
+    return row;
+  };
+
+  /** intent of a delivery, keyed by `sessionId:deliveredAt`. */
+  const intentByKey = new Map<string, string>();
+  for (const line of delivered) {
+    const intent = typeof line.intent === 'string' && line.intent !== '' ? line.intent : 'resume';
+    if (typeof line.sessionId === 'string' && typeof line.deliveredAt === 'number') {
+      intentByKey.set(`${line.sessionId}:${line.deliveredAt}`, intent);
+    }
+    rowFor(intent).deliveries += 1;
+  }
+
+  for (const line of resolved) {
+    if (typeof line.sessionId !== 'string' || typeof line.refDeliveredAt !== 'number') continue;
+    const intent = intentByKey.get(`${line.sessionId}:${line.refDeliveredAt}`);
+    if (intent === undefined) continue;
+    const row = rowFor(intent);
+    row.resolved += 1;
+    if (line.outcome === 'engaged') row.engaged += 1;
+    else if (line.outcome === 'ignored') row.ignored += 1;
+  }
+
+  for (const line of allLines) {
+    if (line.type !== 'annotated') continue;
+    if (typeof line.sessionId !== 'string' || typeof line.refDeliveredAt !== 'number') continue;
+    const intent = intentByKey.get(`${line.sessionId}:${line.refDeliveredAt}`);
+    if (intent === undefined) continue;
+    const reaction = line.reaction;
+    if (
+      reaction === 'positive' ||
+      reaction === 'neutral' ||
+      reaction === 'dismissive' ||
+      reaction === 'negative'
+    ) {
+      rowFor(intent).reactions[reaction] += 1;
+    }
+  }
+
+  for (const row of rows.values()) {
+    row.responseRate = row.resolved > 0 ? row.engaged / row.resolved : 0;
+  }
+  // Stable order: the fixed intent list first, then anything unexpected.
+  const known = ['followup', 'fulfillment', 'event', 'care', 'share', 'resume'];
+  return [...rows.values()].sort((a, b) => {
+    const ai = known.indexOf(a.intent);
+    const bi = known.indexOf(b.intent);
+    if (ai < 0 && bi < 0) return a.intent.localeCompare(b.intent);
+    if (ai < 0) return 1;
+    if (bi < 0) return -1;
+    return ai - bi;
+  });
 }
 
 /**

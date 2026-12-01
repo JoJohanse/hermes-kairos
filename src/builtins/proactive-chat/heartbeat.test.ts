@@ -22,7 +22,13 @@ import { Heartbeat, type HeartbeatDeps, type HeartbeatEvents } from './heartbeat
 import type { JevAuditEntry, JevAuditSink } from './jev-audit.js';
 import type { DeliveredOutcomeEvent } from './outcomes.js';
 import { EMOTION_ASSESSMENT_INSTRUCTION, GATE_SYSTEM_PROMPT } from './prompts.js';
-import type { DecisionBreakdown, EmotionState, HeldStub, ProactiveDeliveryHandler } from './types.js';
+import type {
+  DecisionBreakdown,
+  EmotionState,
+  HeldStub,
+  OutreachCandidate,
+  ProactiveDeliveryHandler,
+} from './types.js';
 
 /** Local wall-clock timestamp on 2026-01-15, the fixed test day. */
 function atLocal(hour: number, minute = 0): number {
@@ -167,6 +173,14 @@ interface HarnessOptions {
   reciprocity?: HeartbeatDeps['reciprocity'];
   /** Optional `utility-shadow` sink. */
   shadow?: HeartbeatDeps['shadow'];
+  /** Optional candidate store adapters (phase 2). */
+  candidates?: HeartbeatDeps['candidates'];
+  /** Optional per-intent send log (phase 2 quotas). */
+  intentSends?: HeartbeatDeps['intentSends'];
+  /** Optional learned intent priors (phase 2 ranking). */
+  intentPriors?: HeartbeatDeps['intentPriors'];
+  /** Optional last-outreach memory (phase 2 briefs). */
+  lastOutreach?: HeartbeatDeps['lastOutreach'];
   /** Clock advance performed by the default `send` (late-clock assertions). */
   sendClockAdvanceMs?: number;
   /**
@@ -239,6 +253,10 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     outcomes: options.outcomes,
     ...(options.reciprocity === undefined ? {} : { reciprocity: options.reciprocity }),
     ...(options.shadow === undefined ? {} : { shadow: options.shadow }),
+    ...(options.candidates === undefined ? {} : { candidates: options.candidates }),
+    ...(options.intentSends === undefined ? {} : { intentSends: options.intentSends }),
+    ...(options.intentPriors === undefined ? {} : { intentPriors: options.intentPriors }),
+    ...(options.lastOutreach === undefined ? {} : { lastOutreach: options.lastOutreach }),
     bundle:
       options.bundle ??
       (options.realBundle
@@ -2036,6 +2054,183 @@ describe('Heartbeat (per-session pipeline)', () => {
       await h.tick(session, atLocal(18, 0));
 
       expect(shadow).toHaveLength(0);
+      expect(h.sent).toHaveLength(0);
+    });
+  });
+
+  describe('candidate layer (phase 2)', () => {
+    /** A due `followup` candidate. */
+    function cand(
+      sessionId: string,
+      overrides: Record<string, unknown> = {},
+    ): OutreachCandidate {
+      return {
+        id: 'cand-1',
+        sessionId,
+        intent: 'followup',
+        reason: 'they promised a draft',
+        evidence: ['m1'],
+        createdAt: BASE_MS,
+        notBefore: BASE_MS,
+        expireAt: BASE_MS + 48 * 3_600_000,
+        priority: 1,
+        state: 'proposed',
+        ...overrides,
+      } as OutreachCandidate;
+    }
+
+    /** The utility slice this block uses: no jitter, no lookahead, `resume` blocked. */
+    const utilitySlice = {
+      decision: {
+        policy: 'utility' as const,
+        sendThreshold: 0.5,
+        quietHours: { start: '23:30', end: '07:00' },
+        timeWindows: [{ startMinute: 0, endMinute: 24 * 60, fitness: 1 }],
+        utility: { lookaheadMinutes: 0, margin: 0.05, jitterMinutes: 0 },
+        reciprocity: { baseSilenceHours: 720, minSilenceHours: 720, maxSilenceHours: 720 },
+      },
+    };
+
+    /** Hook bundle that records what the pipeline asked of the candidate store. */
+    function candidateHooks(sessionId: string, initial: ReturnType<typeof cand>[]) {
+      const list = [...initial];
+      const sentIds: string[] = [];
+      const resolved: string[] = [];
+      const gateAnswers: Array<{ id: string; answer: string }> = [];
+      const recorded: Array<{ intent: string; at: number }> = [];
+      return {
+        list,
+        sentIds,
+        resolved,
+        gateAnswers,
+        recorded,
+        candidates: {
+          select: (_sessionId: string, _priors: Record<string, number>, now: number) =>
+            list.find((c) => c.state === 'proposed' && now >= c.notBefore && now < c.expireAt),
+          applyGateAnswer: (_sessionId: string, id: string, answer: 'defer' | 'silent') => {
+            gateAnswers.push({ id, answer });
+          },
+          markSent: (_sessionId: string, id: string) => {
+            sentIds.push(id);
+            const entry = list.find((c) => c.id === id);
+            if (entry !== undefined) entry.state = 'sent';
+          },
+          markResolved: () => {
+            resolved.push(sessionId);
+          },
+          prune: () => {},
+        } satisfies HeartbeatDeps['candidates'],
+        intentSends: {
+          counts: () => ({ today: 0, week: 0 }),
+          record: (_sessionId: string, intent: string, at: number) => {
+            recorded.push({ intent, at });
+          },
+        } satisfies HeartbeatDeps['intentSends'],
+        intentPriors: {
+          get: (_sessionId: string, _intent: string, fallback: number) => fallback,
+          update: () => {},
+          all: () => ({}),
+        } satisfies HeartbeatDeps['intentPriors'],
+      };
+    }
+
+    /** A session whose last user message is old enough that no guardrail vetoes. */
+    function quietSession(h: Harness) {
+      const session = h.userSession('I will send the draft');
+      const last = session.messages[0];
+      if (last) last.timestamp = BASE_MS - 30 * 3_600_000;
+      session.lastActivityAt = BASE_MS - 30 * 3_600_000;
+      return session;
+    }
+
+    it('sends the selected candidate under its intent, marks it sent, and records the intent quota', async () => {
+      const hooks = candidateHooks('s1', []);
+      const h = makeHarness({
+        slice: utilitySlice,
+        startMs: BASE_MS,
+        candidates: hooks.candidates,
+        intentSends: hooks.intentSends,
+        intentPriors: hooks.intentPriors,
+      });
+      const session = quietSession(h);
+      hooks.list.push(cand(session.id));
+
+      await h.tick(session, BASE_MS);
+
+      // The send happened through the ordinary speak path, under the intent.
+      expect(h.sent).toHaveLength(1);
+      const thought = h.events.find((event) => event.topic === 'proactive:thought');
+      expect(thought?.payload).toMatchObject({ intent: 'followup', candidateId: 'cand-1' });
+
+      // The candidate was retired by the delivery and its intent counted, so a
+      // second tick cannot re-send it.
+      expect(hooks.sentIds).toEqual(['cand-1']);
+      expect(hooks.recorded).toHaveLength(1);
+      expect(hooks.recorded[0]?.intent).toBe('followup');
+
+      await h.tick(session, BASE_MS + 60_000);
+      expect(h.sent).toHaveLength(1);
+    });
+
+    it('folds a gate refusal back into the candidate instead of sending', async () => {
+      const hooks = candidateHooks('s1', []);
+      const audit: JevAuditEntry[] = [];
+      const h = makeHarness({
+        slice: {
+          ...utilitySlice,
+          decision: {
+            ...utilitySlice.decision,
+            gate: { mode: 'llm', jevThreshold: 0.6, minIntervalMinutes: 15 },
+          },
+        },
+        startMs: BASE_MS,
+        // The gate goes through `ctx.llm`: one strict-JSON answer is enough.
+        llm: new StubLlm(async () => ({ content: '{"choice":"silent","pInitiate":0.1}' })),
+        audit: { append: (entry) => audit.push(entry) },
+        candidates: hooks.candidates,
+        intentSends: hooks.intentSends,
+        intentPriors: hooks.intentPriors,
+      });
+      const session = quietSession(h);
+      hooks.list.push(cand(session.id));
+
+      await h.tick(session, BASE_MS);
+
+      expect(h.sent).toHaveLength(0);
+      expect(hooks.gateAnswers).toEqual([{ id: 'cand-1', answer: 'silent' }]);
+      // The audit line carries the phase-2 context, so a refused candidate is
+      // attributable in the stream.
+      expect(audit).toHaveLength(1);
+      expect(audit[0]).toMatchObject({
+        policy: 'utility',
+        intent: 'followup',
+        candidateId: 'cand-1',
+      });
+      expect(audit[0]?.utility).toMatchObject({ threshold: 0.5 });
+    });
+
+    it('does not send when the only candidate is blocked by its intent quota', async () => {
+      const hooks = candidateHooks('s1', []);
+      const h = makeHarness({
+        slice: utilitySlice,
+        startMs: BASE_MS,
+        candidates: {
+          ...hooks.candidates,
+          // A store that keeps offering the candidate: the policy must still
+          // refuse it on the quota, which is what the real `select` prevents.
+          select: () => hooks.list[0],
+        },
+        intentSends: {
+          counts: () => ({ today: 3, week: 3 }),
+          record: () => {},
+        },
+        intentPriors: hooks.intentPriors,
+      });
+      const session = quietSession(h);
+      hooks.list.push(cand(session.id));
+
+      await h.tick(session, BASE_MS);
+
       expect(h.sent).toHaveLength(0);
     });
   });

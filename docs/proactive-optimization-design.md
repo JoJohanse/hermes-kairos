@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 阶段 0、阶段 1 已实现（2026-12-01，尚未提交）；四项关键决策已确认（§2），D4 的自回声验证已完成并复现（§8.1）。阶段 1 的两处偏离本文原设计见 §6.4.2 与 §6.5.1。阶段 2–4 仍为提案 |
+| 状态 | 阶段 0、1、2 已实现（2026-12-01）；四项关键决策已确认（§2），D4 的自回声验证已完成并复现（§8.1）。实现与本文原设计的三处偏离见 §6.4.2（`outreach_pending`）、§6.5.1（休眠会话保留）与 §6.3.2（不可达候选的过滤）。阶段 3–4 仍为提案 |
 | 日期 | 2026-11-30。§8.1 的验证记录写于 2026-12-01，实验于 2026-11-30 进行 |
 | 基线 | `afc969b` |
 | 范围 | `src/builtins/proactive-chat/`、`src/hermes-bridge/`、`hermes-plugin/kairos/`，以及内核的两处加法改动（§6.7） |
@@ -307,6 +307,8 @@ resolvedCount   += 1
 
 #### 6.2.3 对话收束摘要（阶段 2）
 
+**已实现**（`digest.ts`：`DigestScheduler`、`buildDigestRequest`、`parseDigest`；`index.ts` 的 `#runDueDigests` / `#runDigest` / `#applyDigest`）。从 `turn-end` 到候选落盘的全链路有端到端测试（`phase2-wiring.test.ts`）。
+
 这是新的内容信号源，取代按 tick 计费的 LLM 情绪评估。
 
 **触发**：`turn-end` 且 `origin: reply`，并且该回合有配对的 `user-message`。记 `pendingDigestAt = now + digest.debounceMinutes`；期间再来新的用户消息或回合则顺延。到期后在下一轮心跳的会话遍历中、调用 `tick` **之前**执行。每会话至多一个在途摘要；teardown 之后到达的结果直接丢弃。
@@ -346,12 +348,15 @@ resolvedCount   += 1
 
 **校验**（`parseDigest`）：
 
-- `evidence` 中的每个 id 必须出现在本次输入里，否则丢弃该条。
-- 未知 intent、越界数值、缺字段：丢弃该条。
+- `evidence` 中的每个 id 必须出现在本次输入里，否则丢弃该条。**一条坏证据只丢掉那一条**，同一次响应里合规的其他候选照常入库。
+- 未知 intent、越界数值、缺字段：丢弃该条。`resume` 不能作为候选意图（它是无候选时的兜底）。
 - JSON 解析失败：整体丢弃，不产出任何候选。
-- `reactionToLastOutreach` 仅在存在尚未标注的已解决外联时接受。
+- 超长 `reason` / `summary` / `condition` 按 `digest.maxSummaryChars` 截断，而不是丢弃整条。
+- `reactionToLastOutreach` 仅在存在尚未标注的已解决外联时接受；没有可标注对象时该字段被整体忽略（实现里是 `DigestInput.canLabelReaction`）。
 
 LLM 调用失败不重试；该段对话没有摘要，`resume` 兜底策略不受影响。
+
+**位置与时机**（实现）：摘要跑在 `index.ts` 的 `#runDueDigests` 里，在一轮心跳的会话遍历**之前**，每会话至多一个在途摘要（`#digestInFlight`），到期即从队列移除再执行，所以一个慢或失败的摘要在重叠的 tick 上不会跑两次。它不在 `Heartbeat.tick` 内，tick 的「否决 ⇒ 零 LLM」原样成立。
 
 #### 6.2.4 节律（阶段 3）
 
@@ -376,8 +381,8 @@ rhythm(t) = (w × norm(hist)[t] + w0 × windows(t)) / (w + w0)      // w 为样�
 | `followup` 续接未完话题 | 摘要中的开环 | 最早不早于回合结束后 2h；默认 48h 过期 | 0.5 | 每天 3 条 | 可静音 |
 | `fulfillment` 履约 | 用户明确约定的时间 | 在约定时刻，48h 后过期 | 0.4 | 受 `maxPerDay` 约束 | 不可静音 |
 | `event` 外部事件关联 | 外部事件命中开环的触发条件 | 半衰期 6h，24h 后过期 | 0.5 | 每天 2 条 | 可静音 |
-| `care` 情绪关怀 | 摘要中的情绪信号 | 24h 内一次 | 0.7 | 每天 1 条 | 可静音 |
-| `share` 主动分享 | 长期记忆与兴趣画像 | 低优先级 | 0.7 | 每周 2 条 | 可静音 |
+| `care` 情绪关怀 | 摘要中的情绪信号 | 24h 内一次 | **0.38**（原为 0.7，见下） | 每天 1 条 | 可静音 |
+| `share` 主动分享 | 长期记忆与兴趣画像 | 低优先级 | **0.35**（原为 0.7，见下） | 每周 2 条 | 可静音 |
 | `resume` 沉默问候 | 无候选且进入沉默期 | 每个沉默期至多 `maxUnanswered` 次 | `sendThreshold` | 受 `maxPerDay` 约束 | 可静音 |
 
 θ 是该意图的效用发送门槛。`fulfillment` 是用户明确要求的，所以门槛最低，且不受沉默阈值和静音约束。只有当用户约定的时间落在安静时段内时，`fulfillment` 才可在该时刻前后 30 分钟内放行。
@@ -385,6 +390,8 @@ rhythm(t) = (w × norm(hist)[t] + w0 × windows(t)) / (w + w0)      // w 为样�
 这些上限都是硬天花板，叠加在现有的 `maxPerHour`、`maxPerDay` 之下。
 
 #### 6.3.2 候选生命周期
+
+**已实现**（`candidates.ts`：`CandidateStore`、`OpenLoopStore`、`IntentSendLog`；`intent.ts`：`selectCandidate`、`candidateValue`、`applyDefer`、`applySilent`、`IntentPriorStore`）。`npm run sim` 的 C1/C2 钉住选择与排序。
 
 ```
 proposed ──到期──► eligible ──gate defer──► deferred ──到时──► eligible
@@ -412,13 +419,19 @@ interface OutreachCandidate {
 }
 ```
 
-tick 上的选择是确定性的，不调用 LLM：过滤掉未到期、已过期、被静音的候选，按 `value(c, now)` 取最高者，并列时取截止时间更早的。
+tick 上的选择是确定性的，不调用 LLM：过滤掉未到期、已过期、被静音的候选，按 `value(c, now)` 取最高者，并列时取截止时间更早的，再并列则按 id。
+
+**偏离一：不可达候选不参与排序。** 本文原设计只按 `value` 取最高者。一个高优先级但**永远达不到自己 θ**的候选会在它的整个生命周期里挡住排在后面的候选。`selectCandidate` 因此接受 `thresholds`，把 `value < θ[intent]` 的候选直接排除；判定是精确的，因为 `value = priority × prior × freshness`，而 `timeFitness` 与 `sendBudget` 至多 1，所以 `value` 就是效用上限。冷启动先验取配置里的 `intent.prior`，不是 1——否则先验不生效，过滤又会失效。
+
+**偏离二：两个意图的 θ 必须 ≤ 冷启动先验。** 本文原表给 `care` 和 `share` 的 θ 都是 0.7，而它们的冷启动先验是 0.5 和 0.4。由于 `value ≤ prior`，这两个意图在冷启动时**永远发不出去**；而先验只有在该意图**已经发出并得到反馈**时才会移动，于是它们永久死锁——`selectCandidate` 的阈值过滤只会让它们连排序都进不去。实现把 θ 降到先验下方（`care` 0.38、`share` 0.35，都留出 `timeFitness` 的余量）。规则：**一个意图的 θ 必须不高于它的冷启动先验**，否则它永远学不到东西。sim 的 C3 钉住这一条。
 
 gate 对一个具体候选连答 `silent` 时，重问间隔按 4 倍指数拉长，满 3 次即丢弃。这避免同一个被否决的候选反复占用 gate。
 
+**候选的终结有两处，各管一段**：一次投递写 `delivered` 行时把候选标成 `sent`；**结果流的 `resolved` 行**（`applyResolution`）把它标成 `resolved` 并随下一次 prune 移除。反应标签只在它之后到来，用于微调互惠均值，不负责结束候选——否则一个没有跑摘要的部署会永远留着 `sent` 候选。
+
 #### 6.3.3 指令简报
 
-取代固定模板（`delegate.ts`）。hermes 的 agent 依然自己措辞，但现在知道"为什么是现在"：
+**已实现**（`brief.ts`：`buildOutreachBrief`、`toneHint`）。取代固定模板（`delegate.ts`）。hermes 的 agent 依然自己措辞，但现在知道"为什么是现在"：
 
 ```
 [kairos-proactive:<marker>]  intent=followup  priority=0.8
@@ -432,22 +445,30 @@ Constraints:
 
 原始情绪数字移除，换成由情绪推导的一行语气提示（可选）。
 
+**`resume` 模板原样保留**，新行追加在其后。`plugin.test.ts`（冻结的接线 oracle）断言指令里有 `Time since last contact` 与 `socialNeed`，所以 `resume` 的相位 1 形状是兼容面而非遗留物：`buildOutreachBrief` 在 `candidate === undefined` 时逐字复现它，只多一行 `Tone:`。证据引述只取候选 `evidence` 里仍在 transcript 中的 id，至多 2 条，单条截断到 200 字符。
+
 #### 6.3.4 反应分类
 
-摘要顺带给上一次外联打标签，结果写入结果流的新行型 `annotated`（只含 id 与标签，不含文本）：
+**已实现**（`outcomes.ts` 的 `annotate` / `annotationTarget` / `AnnotatedOutcomeEvent`；`reciprocity.ts` 的 `applyReaction`；`heartbeat.ts` 的 `applyReactionLabel`；`calibration.ts` 的 `byIntent`）。摘要顺带给上一次外联打标签，结果写入结果流的新行型 `annotated`（只含 id 与标签，不含文本）：
 
 | 标签 | 对互惠状态的作用 |
 |---|---|
-| `positive` | `target` 取延迟加权值与 1 的较大者 |
+| `positive` | `target` 记 1 |
 | `neutral` | 维持延迟加权值 |
 | `dismissive` | `target` 记 0.2 |
 | `negative` | `target` 记 0；所有意图静音 `negativeCooldownDays`（7 天）；该意图的先验下调 |
 
 `negative` 由 LLM 标签触发，是现有的保留类别第一次有了来源。
 
+**实现细节**：`annotated` 行是 `{type, refDeliveredAt, sessionId, reaction, at}`——不带 `intent`。意图记在 `OutcomeTracker` 内存里的待标注记录上（由 `delivered` 行带出），标注时随 `outcome:annotated` 事件交给心跳去更新对应意图的先验。这样落盘的东西只有 id、标签和时间，与 §6.5.2 的隐私面一致。
+
+若一条 `delivered` 在重启前已经标注过，`initialAnnotated` 会在 init 时回放，所以摘要重跑也不会把同一次投递标注两次。
+
 #### 6.3.5 意图先验
 
-每会话每种意图一个 EWMA（先验：`followup` 0.8、`fulfillment` 0.9、`event` 0.6、`care` 0.5、`share` 0.4、`resume` 0.5），用该意图外联的回应目标值更新，参与 `value` 的计算。
+**已实现**（`intent.ts` 的 `IntentPriorStore`；`DEFAULT_INTENTS[].prior`）。每会话每种意图一个 EWMA（先验：`followup` 0.8、`fulfillment` 0.9、`event` 0.6、`care` 0.5、`share` 0.4、`resume` 0.5），用该意图外联的回应目标值更新，参与 `value` 的计算。
+
+先验随快照持久化（`intentPriors`），冷启动时取配置里的值。一个 `negative` 标签把该意图的 `target` 记为 0，所以被反复拒绝的意图会自己沉下去，而不需要改动全局阈值。
 
 ### 6.4 发送时机
 
@@ -471,7 +492,7 @@ U(c, t)     = value(c, t) × 时刻质量(t)
 
 **阶段 1 的两处简化**（实现以此为准）：
 
-- **`value` 恒为 1。** `resume` 没有竞争候选，所以不存在排序问题；θ 取配置的 `decision.sendThreshold`。阶段 2 引入候选后才用 `value = priority × intentPrior × freshness`。
+- **`value` 恒为 1。** `resume` 没有竞争候选，所以不存在排序问题；θ 取配置的 `decision.sendThreshold`。候选走另一条分支（`evaluateCandidate`），`value = priority × intentPrior × freshness`，θ 取该意图自己的值。
 - **`rhythm`、`heat` 恒为 1。** 节律与跨会话热度在阶段 1–2 都不建模，阶段 3 才接入。
 - `sendBudget(t)` 即现有的 `frequencyLimit`，实现在 `policy-utility.ts` 里按 `sentThisHour` 计算，而不是复用 `decide()` 的整条打分。
 - 前瞻 `H` 默认 180 分钟，步长 15 分钟，纯算术。`margin` 默认 0.05。
@@ -495,16 +516,21 @@ tick(session, now)
   policy === 'score'  ⇒ decide() → gate → hold/promote/deliver，一字不改
   （utility / utility-shadow）⇒ #tickUtility:
     clocks = readClocks(session, lastSendAt)
+    candidate = selectCandidate(...)                   // 阶段 2：纯算术，跳过不可达候选
     decision = evaluateUtility(...)                    // 纯函数；内部再跑一次 guardrail
     decision.kind === 'none' 且 reason 以 'veto:' 开头 ⇒ emit skipped, return
     decision.kind === 'none'（其余，如 outreach_pending / muted / jitter）⇒ return
     decision.kind === 'wait' ⇒ return                  // 零 LLM，不排队
     policy === 'utility-shadow' ⇒ 写 shadow 行, return  // 不发送、不记发送槽、不花 LLM
-    gate（受记忆约束，≤1 次）⇒ 非 generate ⇒ return
-    deliver(resume)                                    // self 生成或 delegate 指令
+    gate（受记忆约束，≤1 次）⇒ 非 generate ⇒ 把答案折回候选（defer 停靠 / silent 计数）并 return
+    deliver(candidate ?? resume)                       // self 生成或 delegate 指令
 ```
 
 `none` 里只有**硬否决**会发 `proactive:skipped`（实现是 `heartbeat.ts#tickUtility`）：`wait`、`outreach_pending`、`jitter` 是每个心跳都可能出现的常态答案，各发一条事件就是噪音，而 `score` 策略从不产生这种量级的事件。这是相对本文早期表述的一处实现收紧。
+
+**候选的等待条件与 `resume` 不同**：`resume` 要等用户沉默达到自适应阈值，候选则只看自己的 `notBefore`..`expireAt`——用户刚说的是"帮我记着这件事"，等他们沉默下去再跟进正好搞反。仍然适用的是全部硬约束、会话级静音、意图在连续未回应下的可静音性，以及意图自己的配额。
+
+**`outreach_pending` 不拦候选**：它是为"一个沉默期至多两条问候"存在的，而一条有依据的跟进不是第二条问候，它由意图配额封顶。`resume` 的这条硬条件原样保留。
 
 `utility` 策略不使用 HOLD band 与 `DelayedQueue`：`wait` 是一个决策，下一 tick 重新评估即可，不需要内容占位符。
 
@@ -574,7 +600,7 @@ silenceThreshold = clamp(adaptiveBase × 2^unansweredStreak, minSilenceHours, ma
 
 #### 6.5.1 快照 v2
 
-**已实现**（`types.ts` 的 `PROACTIVE_CHAT_SNAPSHOT_VERSION = 2`、`PROACTIVE_CHAT_SNAPSHOT_VERSION_V1`、`isProactivePersistedSession`；`index.ts` 的 `#restore` 与 `#save`）。阶段 1 只落了阶段 1 需要的字段，阶段 2 的字段（`lastOutreachText`、`digest`、`openLoops`、`candidates`、`rhythm`）尚未加入：
+**已实现**（`types.ts` 的 `PROACTIVE_CHAT_SNAPSHOT_VERSION = 2`、`PROACTIVE_CHAT_SNAPSHOT_VERSION_V1`、`isProactivePersistedSession`；`index.ts` 的 `#restore` 与 `#save`）。阶段 2 的字段以**可选字段**加入同一个版本 2 包封（阶段 1 写出的文件照常加载），没有 bump 到 v3：
 
 ```jsonc
 {
@@ -586,23 +612,32 @@ silenceThreshold = clamp(adaptiveBase × 2^unansweredStreak, minSilenceHours, ma
       "sends": [ /* 不变 */ ],
       "queue": [ /* 不变，仅 score 策略使用 */ ],
       "reciprocity": { "engageEwma": 0.5, "unansweredStreak": 0, "resolvedCount": 0, "mutedUntil": null },
-      "lastSeenAt": 1700000000000
+      "lastSeenAt": 1700000000000,
+      // 阶段 2（均可选）：
+      "openLoops": [ /* {kind, summary, evidence, trigger?, deadlineAt?} */ ],
+      "candidates": [ /* {id, sessionId, intent, reason, evidence, createdAt, notBefore, expireAt, priority, state, deferUntil?, silentCount?} */ ],
+      "intentPriors": { "followup": 0.72 },
+      "intentSends": [ { "at": 1700000000000, "intent": "followup" } ],
+      "lastOutreachText": "…",
+      "lastOutreachAt": 1700000000000
     }
   }
 }
 ```
 
-`reciprocity` 只在它偏离冷启动状态时才写；`lastSeenAt` 每次保存都写，为迁移路径和阶段 2 留着。
+`reciprocity` 只在它偏离冷启动状态时才写；`lastSeenAt` 每次保存都写。阶段 2 的字段同样只在有内容时写，且到期（`expireAt` / `deadlineAt`）的候选与开环在保存前就被裁掉。
 
-**迁移**：**已实现**。读到 `version: 1` 时按 v2 读取（`isSnapshot` 同时接受两个版本），新字段取默认值，`emotion`、`sends`、`queue` 原样带过，`reciprocity` 从冷启动开始。版本高于 2 或结构损坏：警告并全新开始（不变）。`lastSeenAt` 在下一次保存时写入；恢复路径本身不打这个时间戳（目前也没有读者）。
+**`intentSends` 必须落盘**：意图配额（每天 3 条 follow-up 之类）是硬天花板，只在内存里记就会在每次重启时重置，一个频繁重启的部署可以把同一种意图发到任意多次。它只保留一周（最长的窗口）内的记录。
+
+**迁移**：**已实现**。读到 `version: 1` 时按 v2 读取（`isSnapshot` 同时接受两个版本），新字段取默认值，`emotion`、`sends`、`queue` 原样带过，`reciprocity` 从冷启动开始，阶段 2 的字段全部缺失（等价于"还没跑过摘要"）。版本高于 2 或结构损坏：警告并全新开始（不变）。`lastSeenAt` 在下一次保存时写入；恢复路径本身不打这个时间戳（目前也没有读者）。
 
 **偏离：休眠会话保留（§6.5.1 原设计的裁剪规则）未实现。** 本文原设计让"重启后尚未重建的会话"保留最多 7 天。实现时发现 `plugin.test.ts`（本插件未改动的接线 oracle）钉住的是相反行为——"运行时移除的会话，下一次快照里必须被丢弃"——因此休眠保留被回退。现在：
 
 - 快照仍然裁剪到活跃会话（`liveIds`），不保留休眠条目。
-- `lastSeenAt` 仍写入，但 `DORMANT_SESSION_TTL_HOURS` 存在而未用于保留，只服务迁移路径与阶段 2（候选落盘后保留才有意义）。
+- `lastSeenAt` 仍写入，但 `DORMANT_SESSION_TTL_HOURS` 存在而未用于保留，只服务迁移路径（候选落盘并不改变这条：候选属于会话，会话不在了就无从评估）。
 - 恢复仍然读 v1 并迁移。
 
-"无信号则不存"的规则相应扩展：情绪为初始值、无发送、无 stub、互惠状态为初始值（`ReciprocityStore.isPristine`）的条目不写。
+"无信号则不存"的规则相应扩展：情绪为初始值、无发送、无 stub、互惠状态为初始值（`ReciprocityStore.isPristine`）、且没有任何阶段 2 字段的条目不写。
 
 #### 6.5.2 隐私
 
@@ -625,12 +660,12 @@ D2 接受的代价与对应的最小化措施：
 
 | 流 | 变更 | 阶段 |
 |---|---|---|
-| `jev-audit.jsonl` | 阶段 0：保留 2000 行、上限 4 MiB，沿用裁决且花了 token 的 tick 写 `memoHit: true` 行。阶段 2：gate 行增加 `policy`、`intent`、`candidateId`、`utility` 分项 | 0、2 |
-| `jev-outcomes.jsonl` | `delivered` 增加 `intent`、`candidateId`；新增 `annotated` 行型 | 2 |
+| `jev-audit.jsonl` | 阶段 0：保留 2000 行、上限 4 MiB，沿用裁决且花了 token 的 tick 写 `memoHit: true` 行。**阶段 2（已实现）**：gate 行增加 `policy`、`intent`、`candidateId`、`utility{value,timeFitness,sendBudget,utility,threshold}`；全部可选，`score` 策略的行保持阶段 1 形状 | 0、2 |
+| `jev-outcomes.jsonl` | **阶段 2（已实现）**：`delivered` 增加可选的 `intent`、`candidateId`（`resume` 保持不写，读回时当作 `resume`）；新增 `annotated` 行型 | 2 |
 | `policy-shadow.jsonl`（新） | **已实现（阶段 1）**：`utility-shadow` 的"本会发送"记录（`policy-shadow.ts`，`PolicyShadowLog`，`type: 'would-send'`），只含 id、意图、效用分项。不写进 audit，避免污染成本与校准统计。每次 512 KiB 轮转到最后 2000 行；`wait`/`none` 的 tick 不记录——影子要回答的是"utility 会在什么时候开口"，记下每个安静的 tick 只会把它埋掉。**注意实现语义**：`utility-shadow` 替换本 tick 的结果，而不是在旁边与 `score` 并行——它不发送、不记发送槽、不花 LLM。`actualOutcome` 记录的是**同一时刻 `score` 的算术会给出什么裁决**（`decide` 是纯算术、零花费），所以一个文件就能回答"两个策略在这里会不会分歧"，不必跨两次运行对比 | 1 |
-| `npm run report` | 增加按意图的回应率、gate 调用量、退避轨迹 | 2 |
+| `npm run report` | **阶段 2（已实现）**：按意图的回应率与反应标签分布（`CalibrationMetrics.byIntent`，Markdown 报告新增 "By intent" 表）。gate 调用量与退避轨迹从既有的 gate 行与结果流读出，未单独成表 | 2 |
 
-`annotated` 的形状：`{ type, refDeliveredAt, sessionId, reaction, at }`，不含文本。
+`annotated` 的形状：`{ type, refDeliveredAt, sessionId, reaction, at }`，不含文本，也不含意图（意图在内存中随待标注记录保留，标注时经事件交给心跳）。
 
 ### 6.7 内核加法改动与配置
 
@@ -651,14 +686,15 @@ D2 接受的代价与对应的最小化措施：
 | `decision.reciprocity.maxSilenceHours` | `168` | **1（已实现）** | 阈值上限 |
 | `decision.reciprocity.maxUnanswered` | `2` | **1（已实现）** | 静音所需的连续未回应次数 |
 | `decision.reciprocity.ewmaAlpha` | `0.3` | **1（已实现）** | EWMA 步长 |
-| `decision.reciprocity.negativeCooldownDays` | `7` | 1（已解析，`negative` 仍无自动来源） | 负反馈后的静音天数 |
+| `decision.reciprocity.negativeCooldownDays` | `7` | **1、2（`negative` 已有自动来源）** | 负反馈后的静音天数 |
 | `decision.utility.lookaheadMinutes` | `180` | **1（已实现）** | 前瞻窗口 |
 | `decision.utility.margin` | `0.05` | **1（已实现）** | 前瞻比较的余量 |
 | `decision.utility.jitterMinutes` | `20` | **1（已实现）** | 抖动上限 |
-| `decision.intent` | 见 §6.3.1 | 2 | 各意图的 θ、配额、时效 |
-| `digest.debounceMinutes` | `4` | 2 | 回合结束后的等待 |
-| `digest.historyMessages` | `12` | 2 | 摘要输入的消息数 |
-| `digest.maxSummaryChars` | `200` | 2 | 单条摘要的长度上限 |
+| `decision.intents.<intent>` | 见 §6.3.1 | **2（已实现）** | 每种意图的 `threshold`、`dailyCap`、`weeklyCap`、`expireHours`、`notBeforeMinutes`、`muteable`、`prior`；未知意图名告警并忽略 |
+| `digest.enabled` | `true` | **2（已实现）** | 关掉即完全不请求摘要，`resume` 是唯一意图 |
+| `digest.debounceMinutes` | `4` | **2（已实现）** | 回合结束后的等待 |
+| `digest.historyMessages` | `12` | **2（已实现）** | 摘要输入的消息数 |
+| `digest.maxSummaryChars` | `200` | **2（已实现）** | 单条摘要的长度上限 |
 | `rhythm.enabled` | `true` | 3 | 是否启用节律模型 |
 | `rhythm.halfLifeDays` | `30` | 3 | 遗忘半衰期 |
 
@@ -694,6 +730,12 @@ Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 
 - **上限只能收紧**。自适应层不得让发送超过 `maxPerHour`、`maxPerDay`、`quietHours`。
 - **候选必须有依据**。没有通过校验的 `evidence` 的候选不得进入 gate。
 - **快照 v1 可迁移**；损坏时警告并全新开始。
+- **候选至多发送一次。** 一次投递把候选标成 `sent`，`isCandidateSelectable` 从此拒绝它；结果流的 `resolved` 行再把它标成 `resolved` 并在下一次 prune 移除。`phase2-wiring.test.ts` 与 `candidates.test.ts` 各自钉住一段。
+- **不可达的候选不阻塞会话。** `selectCandidate` 排除 `value < θ[intent]` 的候选（`value` 就是效用上限，因为 `timeFitness`/`sendBudget` ≤ 1），所以一个永远达不到自己门槛的高优先级候选不会挡住排在后面的候选（§6.3.2 的偏离，`intent.test.ts` 与 sim C2 钉住）。
+- **摘要不改写发送时机。** 摘要只写候选、开环、先验与语气；它不调用 `ctx.send`、不写发送槽、不改互惠状态（先验是它唯一影响排序的产物，且只经既有 `value` 公式生效）。
+- **`annotated` 只含 id、标签与时间。** 不含文本、不含意图；意图由内存记录在标注时交给心跳（§6.3.4）。
+- **意图配额跨重启成立。** `intentSends` 随快照落盘，否则一次重启就把每种意图的日/周上限清零。
+- **一次外联带一个意图。** `delivered`、`proactive:thought` 与 `proactive:delegate` 都带 `intent`（缺省即 `resume`），这是 §8.2 验收指标"80% 以上带意图与依据"的度量口径。
 
 ### 7.2 测试矩阵
 
@@ -705,8 +747,11 @@ Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 
 | `policy-wiring.test.ts`（**已实现**） | `utility` 经普通发言路径交付；用户刚发言时零花费；`utility-shadow` 写真实流且不交付；默认 `score` 不受 utility 机制影响；快照 v2 与 v1 迁移 |
 | `heartbeat.test.ts`（扩充，**已实现**） | `utility` 下否决 ⇒ 零 LLM（含情绪评估）；`wait`/`none` 零 LLM；≤1 次 gate；gate `defer` 拒绝、`initiate` 放行、失败 fail-open；不用 HOLD band（永不入队 stub）；已 `engaged` 的用户更早被联系；解析写入互惠状态、用户消息清零 streak；shadow 模式从不交付；`policy` 缺省即 `score` |
 | gate 记忆 | 指纹未变不重问；指纹变化立即重问；最小间隔生效。用仿真 G1 的场景断言调用次数 |
-| `digest.test.ts` | 解析失败 ⇒ 无候选；伪证证据被丢弃；`turn-end` 无配对用户消息 ⇒ 不触发；防抖顺延；teardown 后丢弃 |
-| `candidates.test.ts` | 生命周期转换；`silent` 的指数重问；到期裁剪；确定性选择 |
+| `digest.test.ts`（**已实现**） | 解析失败 ⇒ 无候选；伪证证据被丢弃且不连坐同响应的合规项；`resume` 不是合法候选意图；超长字段被截断而非丢弃；无待标注外联时忽略反应标签；防抖顺延；`due` / `clear` |
+| `intent.test.ts`（**已实现**） | value = priority × prior × freshness；并列按截止时间再按 id，与插入顺序无关；`defer` 停靠、`silent` 4 倍指数、第三次丢弃；`muteable` 与配额；阈值过滤掉不可达候选；先验的更新与回放 |
+| `candidates.test.ts`（**已实现**） | 生命周期转换；同一会话的重复提案被合并；`sent` 不再被选中、`resolved` 后随 prune 移除；到期裁剪；新建条目上限；两个存储的 serialize/restore；`IntentSendLog` 的日/周计数与陈旧行丢弃 |
+| `brief.test.ts`（**已实现**） | `resume` 模板逐字保留（`Time since last contact` / `socialNeed`）；候选简报含意图、理由、至多 2 条证据、约束与语气；缺失证据不伪造转述；长引述被截断 |
+| `phase2-wiring.test.ts`（**已实现**） | `turn-end` 才触发摘要（用户消息单独不触发）；防抖；自有外联与空 `unknown` 不触发；`digest.enabled: false` 完全不请求；合规开环落盘、伪造的被丢弃；候选带 `intent`/`candidateId` 写入结果流；证据门拒绝的候选不发；`annotated` 写盘且不含 `intent`；`negative` 写入 `mutedUntil`；阶段 1 的 v2 文件仍可加载 |
 | 快照 v2（**已实现**） | v1 迁移；写入 `lastSeenAt` 与 `reciprocity`；损坏/高版本 ⇒ 警告加全新开始；`reciprocity` 跨重启恢复。**休眠会话保留未实现**（§6.5.1）：现有 oracle 钉住的是"丢弃" |
 | 时区 | 非服务器时区的安静时段判定正确；空值回退服务器本地 |
 | `src/hermes-bridge/main.test.ts`（**已实现**） | `turn-end` 经 `runtime.send` 且带溯源（`origin`/`turnId`）；非法 `origin` 归一为 `unknown`；空 `assistantResponse` 仍追加；回声的 `user-message` 被丢弃；`agent-message` 仍被接受；`/health` 带 `contract` |
@@ -714,7 +759,7 @@ Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 
 | 回声防护（阶段 0，已实现） | TS：`echo-guard.test.ts`（签发、只匹配本会话、窗口、每会话上限、清洗标记），`main.test.ts`（入站丢弃丷新建会话、其他会话与其他文本放行、窗口过后放行、`send` 不盖章），`boot.test.ts`（经 `bootBridge` 启动、走真实 socket 的往返）。Python：登记与失败撤销、会话/标记/窗口的作用域、转发器丢弃（含从 history 回退取到的情况）、经过 `register()` 的端到端、卸载清理 |
 | gate 记忆（阶段 0，已实现） | `gate-memo.test.ts`：指纹分桶、四档间隔规则、失败不立即重试、作废、上限；以及插件级的一条：用户发言后重新询问。`heartbeat.test.ts`：间隔内沿用、未变状态四档后重问、交付后重新询问、审计行的写与不写 |
 | 用户时区（阶段 0，已实现） | `decision.test.ts`：全部用 UTC 时刻加命名时区断言，不依赖机器时区，含夏令时；`heartbeat.test.ts`：按用户时区的安静时段否决且零 gate 调用、gate 状态里的 `hourOfDay` |
-| `npm run sim`（阶段 0，已实现；阶段 1 追加 U1/U2） | `sim.test.ts`：每个场景与基线一致（A–G、G1、G3、U1、U2）；F 与 B 逐分钟相同；G1 与 G3 的调用次数相等；U1 的验收断言（≤2 条、第二条更晚）；U2 的每日发送数；漂移时的报告文本 |
+| `npm run sim`（阶段 0，已实现；阶段 1 追加 U1/U2；阶段 2 追加 C1/C2/C3） | `sim.test.ts`：每个场景与基线一致（A–G、G1、G3、U1、U2、C1、C2、C3）；F 与 B 逐分钟相同；G1 与 G3 的调用次数相等；U1 的验收断言（≤2 条、第二条更晚）；U2 的每日发送数；C1 的意图归因、C2 的排序顺序、C3 的「θ ≤ 先验才可达」；漂移时的报告文本 |
 
 既有测试随行为有意改变的地方：`main.test.ts` 里事件总线回退路径的回调体断言加上了标记行；两条"10 分钟后再问 gate"的既有测试把第二次 tick 挪到 18:45（满一个最小间隔），意图不变；`config.test.ts` 与 `outcomes.test.ts` 里对完整配置和保留行数的断言随新字段更新。每个改过的测试文件都对照 HEAD 逐条核对过测试名，没有测试被删除。`plugin.test.ts` 未改动且保持通过。`npx tsc -p tsconfig.test.json` 在改动测试后必须通过。
 
@@ -735,6 +780,9 @@ Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 
 | G3 | 0 | 116 | 同上，1.5 秒心跳；记忆前是 265,071 |
 | **U1** | **4 周 2 条** | — | **`utility`，用户从不回复。首条 Tue 09:10；第二条在首条被清扫为 `ignored`（24h）且阈值翻倍到 48h 之后。这是 §8.2 的验收标准在仿真里的形态** |
 | **U2** | **2 周 37 条** | — | **`utility`，用户每次在外联后 5 分钟回复。首条 Tue 09:10；此后收敛到自适应阈值的约 6h 下限——每天约 3 条，落在 07:00、13:1x、19:2x，不在时窗边缘** |
+| **C1** | **1 周 1 条** | — | **`utility` + 一条到期 `followup` 候选；用户从不回复。首条 Mon 09:05（0.8 时窗内第一个 tick），意图归因 `followup`。`resume` 被 720h 的阈值完全挡住，所以这条只能来自候选** |
+| **C2** | **1 周 2 条** | — | **`utility` + `care` 与 `followup` 两个同优先级候选。排序由意图先验决定：`followup`（0.8）先发，`care`（0.5）随后。`sendIntents` 的顺序就是排序的断言** |
+| **C3** | **1 周 1 条** | — | **`utility` + 一条 `care` 候选。`care` 的 θ（0.38）低于冷启动先验（0.5），所以它能在没有任何反馈时发出第一条；若 θ 高于先验（原文的 0.7），这个意图永远发不出去，先验永远学不到** |
 
 `sim.test.ts` 里另有一条验收测试直接断言 U1 的发送数 ≤ 2 且第二条晚于第一条、U2 的每日发送数在 2 与 4 之间。每次改动决策代码都要跑。
 
@@ -862,7 +910,7 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 |---|---|---|
 | **0 止血**（已完成，2026-12-01） | 门禁验证（见 §8.1）；标记与回声防护（两条 lane）；gate 记忆；审计保留行数；`timezone.user`；`npm run sim`；更正 README 的「机制 2」 | 实测：两条 lane 的回声测试通过，验证环境里修复后无 `resolved` 行；G1 从每天 947 次降到 16.6 次；`npm run sim` 的 A–G 与实现前逐分钟一致。**独立审查后修掉**：记住的 gate 失败被误归因为 `score` 且其 token 未进审计（现归因为失败的 gate 并写 `memo_failed` 行）；指纹漏 `sendsToday`；Python lane 用裸标记 id 匹配（现与 sidecar 一致，按完整标记行）；sim 的 F/G 增加 `heldEvents` 基线 |
 | **1 闭环时机**（已完成，2026-12-01） | `turn-end` 与消息溯源（契约 v3、`Message.metadata`）；三时钟（`clocks.ts`）；`utility` 与 `utility-shadow` 策略（此时只有 `resume`，`value`/`rhythm`/`heat` 为 1）；互惠状态（`reciprocity.ts`）；`policy-shadow.jsonl`；快照 v2 与 v1 迁移；抖动与前瞻；`outreach_pending` | **验收标准已达成**（`npm run sim`）：从不回复的画像 U1 在 4 周内只发 2 条，且第二条晚于第一条（间隔随退避递增）；秒回画像 U2 收敛到约 6h 间隔（每天约 3 条，2 周 37 条）。休眠会话保留推迟到阶段 2（§6.5.1）。**独立审查后修掉**：宿主回复被当作「我方之前的外发」喂进提示词（`context.ts` 现排除 `origin: 'reply'`）；`self` 模式外发未打溯源标记（现传 `origin: 'outreach'`）；`claim_turn` 的跨会话共用键（现按会话）；`turn-end` 分类读的是会被时间窗口裁剪的标记表（现独立一张只按数量裁剪的表）；`#gateState.idleMinutes` 读的是任意活动（现读用户缺席）；sidecar 未强制契约的 4000 字符上限（现裁剪） |
-| **2 意图层** | 摘要；候选与开环；指令简报；反应标注；休眠会话保留；审计与结果流扩展；按意图的校准报告 | 80% 以上的外联带意图与依据；`negative` 可被检测并触发静音 |
+| **2 意图层**（已完成，2026-12-01） | 摘要（`digest.ts`）；候选与开环（`candidates.ts`、`intent.ts`）；指令简报（`brief.ts`）；反应标注（`annotated` 行）；审计与结果流扩展；按意图的校准报告。**休眠会话保留未做**（§6.5.1） | **已达成**：`phase2-wiring.test.ts` 证明一次外联带 `intent` 与 `candidateId` 落入结果流（`resume` 是唯一的无意图外联，且它只在没有任何候选时发生，所以"带意图与依据"的口径是"非 `resume` 的占比"）；`negative` 标签写入 `mutedUntil` 并计入 `byIntent.reactions`；sim C1/C2 钉住排序与意图归因 |
 | **3 信号扩展** | 节律模型；忙碌守卫与断点加成；外部事件 | 发送时刻落在用户的节律高段；事件触发的跟进可端到端演示 |
 | **4 校准与切换** | 影子模式对比；意图先验；把默认策略切到 `utility` | 影子数据证明 `utility` 在回应率与打扰度上不劣于 `score` |
 

@@ -84,6 +84,23 @@ export interface JevAuditEntry {
    * see. Such lines are not judgments and have no latency.
    */
   memoHit?: true;
+  /**
+   * Which sending policy asked (design doc §6.6). Absent on phase-1 lines, which
+   * were all `score`-policy judgments.
+   */
+  policy?: 'score' | 'utility' | 'utility-shadow';
+  /** What the outreach was for, when a candidate (or `resume`) was being sent. */
+  intent?: string;
+  /** The digest candidate behind the judgment, when there was one. */
+  candidateId?: string;
+  /** The utility arithmetic behind a `utility` judgment (absent under `score`). */
+  utility?: {
+    value: number;
+    timeFitness: number;
+    sendBudget: number;
+    utility: number;
+    threshold: number;
+  };
 }
 
 /** Minimal append-only sink the heartbeat writes audit records to. */

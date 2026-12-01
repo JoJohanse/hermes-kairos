@@ -53,6 +53,33 @@ describe('baseline simulation (npm run sim)', () => {
     expect(perDay).toBeLessThan(4);
   }, 90_000);
 
+  it('sends a digest candidate with its intent, and ranks deterministically (phase 2)', async () => {
+    const c1 = await runSimulation(scenario('C1').startAt, scenario('C1').options);
+    // The whole point of the candidate layer: the send is attributed to its
+    // intent, and it happens without waiting for the user to go silent.
+    expect(c1.sendIntents).toEqual(['followup']);
+    expect(c1.candidateSends).toBe(1);
+
+    const c2 = await runSimulation(scenario('C2').startAt, scenario('C2').options);
+    // Two candidates with equal priority: the intent prior breaks the tie, so the
+    // follow-up (0.8) goes before care (0.5) — and both eventually send.
+    expect(c2.sendIntents).toEqual(['followup', 'care']);
+    expect(c2.candidateSends).toBe(2);
+
+    // Ranking is a pure function of the candidates, so the same inputs on a
+    // re-run must pick the same one.
+    const again = await runSimulation(scenario('C2').startAt, scenario('C2').options);
+    expect(again.sendIntents).toEqual(c2.sendIntents);
+    expect(again.sendTimes).toEqual(c2.sendTimes);
+
+    // `care` must be reachable from a cold start: its θ has to sit at or below
+    // its cold-start prior, or the intent can never fire and its prior can never
+    // learn (the design doc's original θ 0.7 made it dead).
+    const care = await runSimulation(scenario('C3').startAt, scenario('C3').options);
+    expect(care.sendIntents).toEqual(['care']);
+    expect(care.candidateSends).toBe(1);
+  }, 90_000);
+
   it('reports a drift with the numbers on both sides', async () => {
     const base = scenario('B');
     const result = await runSimulation(base.startAt, base.options);

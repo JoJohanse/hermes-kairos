@@ -113,6 +113,8 @@ export interface ProactiveDecisionConfig {
   reciprocity: ProactiveReciprocityConfig;
   /** The `utility` policy's lookahead and jitter. */
   utility: ProactiveUtilityConfig;
+  /** Per-intent thresholds, quotas and timing. */
+  intents: ProactiveIntentConfig;
 }
 
 /**
@@ -139,6 +141,111 @@ export interface ProactiveReciprocityConfig {
   ewmaAlpha: number;
   /** Silence after a `negative` label, in days. `0` disables. */
   negativeCooldownDays: number;
+}
+
+/**
+ * What a proactive outreach is trying to accomplish (design doc §6.3.1).
+ *
+ * Phase 1 only produced `resume`. Phase 2 adds the five intents a digest can
+ * propose; each one carries its own utility threshold, expiry and quota.
+ */
+export type OutreachIntent =
+  | 'followup'
+  | 'fulfillment'
+  | 'event'
+  | 'care'
+  | 'share'
+  | 'resume';
+
+/** Per-intent timing, threshold and quota rules (design doc §6.3.1). */
+export interface ProactiveIntentRuleConfig {
+  /** Utility a send of this intent must reach. */
+  threshold: number;
+  /** Hard ceiling of sends of this intent per trailing day; `0` means "none". */
+  dailyCap: number;
+  /** Hard ceiling per trailing week; `0` means "none". */
+  weeklyCap: number;
+  /** Default candidate lifetime for this intent, in hours. */
+  expireHours: number;
+  /** Earliest offset from the digest that a candidate of this intent may send. */
+  notBeforeMinutes: number;
+  /** Whether a consecutive-unanswered mute silences this intent. */
+  muteable: boolean;
+  /** Cold-start prior for this intent's response rate. */
+  prior: number;
+}
+
+/** Every intent's rules, keyed by intent. */
+export type ProactiveIntentConfig = Record<OutreachIntent, ProactiveIntentRuleConfig>;
+
+/**
+ * Conversation-digest configuration (design doc §6.2.3).
+ *
+ * The digest is the phase-2 content signal: one LLM call per finished
+ * conversation segment, replacing the per-tick emotion assessment.
+ */
+export interface ProactiveDigestConfig {
+  /** When false, no digest is ever requested and `resume` stays the only intent. */
+  enabled: boolean;
+  /** Wait this long after a host turn before summarising, so a burst is one call. */
+  debounceMinutes: number;
+  /** Transcript messages fed to the digest model. */
+  historyMessages: number;
+  /** Maximum characters of a summary, reason or condition. */
+  maxSummaryChars: number;
+}
+
+/**
+ * An unfinished matter the digest found in the conversation (design doc §6.2.3).
+ *
+ * Kept for the follow-up path: an open loop is *why* a `followup` candidate
+ * exists, and its trigger tells a later phase when the loop becomes actionable.
+ */
+export interface OpenLoop {
+  kind: 'promise' | 'question' | 'plan' | 'pending_user';
+  summary: string;
+  /** Transcript message ids that support it; every id must be in the input. */
+  evidence: string[];
+  trigger?: {
+    type: 'time' | 'event' | 'none';
+    /** Offset from the digest, in minutes (time triggers only). */
+    atMinutes?: number;
+    /** ≤ `digest.maxSummaryChars` characters, for event triggers. */
+    condition?: string;
+  };
+  /** Absolute time this loop stops being worth raising (ms since epoch). */
+  deadlineAt?: number;
+}
+
+/** Lifecycle of an {@link OutreachCandidate} (design doc §6.3.2). */
+export type CandidateState =
+  | 'proposed'
+  | 'eligible'
+  | 'deferred'
+  | 'sent'
+  | 'resolved'
+  | 'dropped';
+
+/** One outreach proposal the digest produced, and its journey to a send. */
+export interface OutreachCandidate {
+  id: string;
+  sessionId: string;
+  /** Never `resume`: a silence greeting is fallback, not a candidate. */
+  intent: Exclude<OutreachIntent, 'resume'>;
+  /** Why reaching out now makes sense; ≤ `digest.maxSummaryChars`. */
+  reason: string;
+  /** Transcript message ids (never text) that ground the reason. */
+  evidence: string[];
+  createdAt: number;
+  notBefore: number;
+  expireAt: number;
+  /** Ranking weight in `[0, 1]` from the digest. */
+  priority: number;
+  state: CandidateState;
+  /** When a `deferred` candidate becomes eligible again (gate `defer`). */
+  deferUntil?: number;
+  /** How often the gate has answered `silent` for it. */
+  silentCount?: number;
 }
 
 /** The `utility` policy's configuration (design doc §6.4.1). */
@@ -276,6 +383,7 @@ export interface ProactiveChatResolvedConfig {
   delivery: ProactiveDeliveryConfig;
   outcomes: ProactiveOutcomesConfig;
   timezone: ProactiveTimezoneConfig;
+  digest: ProactiveDigestConfig;
 }
 
 /** Payload for the `proactive:thought` event (emitted when a thought is sent). */
@@ -286,6 +394,10 @@ export interface ProactiveThoughtEvent {
   breakdown: DecisionBreakdown;
   stimuli: string[];
   timestamp: number;
+  /** What the outreach was for; absent means the `resume` fallback. */
+  intent?: OutreachIntent;
+  /** The digest candidate behind it, when there was one. */
+  candidateId?: string;
 }
 
 /**
@@ -300,6 +412,10 @@ export interface ProactiveDelegateEvent {
   directive: string;
   score: number;
   breakdown: DecisionBreakdown;
+  /** What the outreach was for; absent means the `resume` fallback. */
+  intent?: OutreachIntent;
+  /** The digest candidate behind it, when there was one. */
+  candidateId?: string;
 }
 
 /**
@@ -388,6 +504,15 @@ export type ProactiveDeliveryHandler = (payload: ProactiveDeliveryPayload) => Pr
 /** Current schema version for {@link ProactiveChatSnapshot}. */
 export const PROACTIVE_CHAT_SNAPSHOT_VERSION = 2;
 
+/**
+ * Cap on the persisted text of the last outreach.
+ *
+ * The brief hands the delegate "do not repeat your last outreach", and the
+ * reaction labeller needs to know what was said. Only this one string is kept,
+ * and only this long (design doc §6.5.2).
+ */
+export const LAST_OUTREACH_TEXT_MAX_CHARS = 200;
+
 /** The version-1 shape, still read (migrated in place on restore). */
 export const PROACTIVE_CHAT_SNAPSHOT_VERSION_V1 = 1;
 
@@ -409,6 +534,25 @@ export interface ProactivePersistedSession {
    * how long it has been asleep and when to expire. Absent in v1.
    */
   lastSeenAt?: number;
+  /**
+   * Phase 2 (additive to schema version 2 — every field is optional, so a v2
+   * file written by phase 1 still loads): the open loops and candidates the last
+   * digest produced, and the text of the last outreach (for the "do not repeat"
+   * constraint and reaction labelling). Text is capped by
+   * `digest.maxSummaryChars` / {@link LAST_OUTREACH_TEXT_MAX_CHARS}.
+   */
+  openLoops?: OpenLoop[];
+  candidates?: OutreachCandidate[];
+  lastOutreachText?: string;
+  /** When the last deliverable outreach went out, for reaction labelling. */
+  lastOutreachAt?: number;
+  /** Learned per-intent response priors (design doc §6.3.5). */
+  intentPriors?: Record<string, number>;
+  /**
+   * Intent-tagged send timestamps inside the trailing week, backing the hard
+   * per-intent quotas. Without them a restart would silently reset every quota.
+   */
+  intentSends?: Array<{ at: number; intent: string }>;
 }
 
 /**
@@ -434,7 +578,13 @@ export interface ProactiveChatSnapshot {
 export interface ProactiveChatSnapshotV1 {
   version: typeof PROACTIVE_CHAT_SNAPSHOT_VERSION_V1;
   savedAt: number;
-  sessions: Record<string, Omit<ProactivePersistedSession, 'reciprocity' | 'lastSeenAt'>>;
+  sessions: Record<
+    string,
+    Omit<
+      ProactivePersistedSession,
+      'reciprocity' | 'lastSeenAt' | 'openLoops' | 'candidates' | 'lastOutreachText' | 'lastOutreachAt'
+    >
+  >;
 }
 
 /** Either version, as read off disk before migration. */

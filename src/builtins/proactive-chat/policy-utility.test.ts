@@ -376,3 +376,133 @@ describe('the shipped defaults', () => {
     });
   });
 });
+
+describe('a ranked candidate (phase 2)', () => {
+  const candidate = (overrides: Record<string, unknown> = {}) => ({
+    id: 'cand-1',
+    sessionId: 's1',
+    intent: 'followup' as const,
+    reason: 'they promised a draft',
+    evidence: ['m1'],
+    createdAt: at(18, 30),
+    notBefore: at(18, 30),
+    expireAt: at(18, 30) + 48 * HOUR,
+    priority: 0.9,
+    state: 'proposed' as const,
+    ...overrides,
+  });
+
+  /** The input plus a candidate subject (and the rule it is judged by). */
+  function withCandidate(overrides: Partial<UtilityInput> = {}) {
+    const decision0 = decision();
+    const cand = candidate();
+    return input({
+      // A candidate does not depend on the user having gone silent: they asked.
+      clocks: {
+        lastUserMessageAt: at(18, 30) - 10 * MINUTE,
+        lastAgentReplyAt: at(18, 30) - 5 * MINUTE,
+        lastOutreachAt: undefined,
+        lastActivityAt: at(18, 30) - 5 * MINUTE,
+      },
+      subject: {
+        kind: 'candidate',
+        candidate: cand,
+        rule: decision0.intents.followup,
+        prior: 0.8,
+      },
+      intentSends: { today: 0, week: 0 },
+      ...overrides,
+    });
+  }
+
+  it('sends a due candidate even though the user has not gone silent', () => {
+    const verdict = evaluateUtility(withCandidate());
+    expect(verdict.kind).toBe('send');
+    if (verdict.kind === 'send') {
+      expect(verdict.intent).toBe('followup');
+      expect(verdict.candidate?.id).toBe('cand-1');
+    }
+  });
+
+  it('waits while the candidate is not due, without spending anything', () => {
+    const verdict = evaluateUtility(
+      withCandidate({ subject: {
+        kind: 'candidate',
+        candidate: candidate({ notBefore: at(18, 30) + HOUR }),
+        rule: decision().intents.followup,
+        prior: 0.8,
+      } }),
+    );
+    expect(verdict.kind).toBe('none');
+    if (verdict.kind === 'none') expect(verdict.reason).toBe('not_due');
+  });
+
+  it('refuses an expired candidate', () => {
+    const verdict = evaluateUtility(
+      withCandidate({ subject: {
+        kind: 'candidate',
+        candidate: candidate({ expireAt: at(18, 30) }),
+        rule: decision().intents.followup,
+        prior: 0.8,
+      } }),
+    );
+    expect(verdict.kind).toBe('none');
+    if (verdict.kind === 'none') expect(verdict.reason).toBe('expired');
+  });
+
+  it('honours the intent quota before anything else', () => {
+    const verdict = evaluateUtility(withCandidate({ intentSends: { today: 3, week: 3 } }));
+    expect(verdict.kind).toBe('none');
+    if (verdict.kind === 'none') expect(verdict.reason).toBe('intent_quota');
+  });
+
+  it('is silenced by an unanswered streak only for muteable intents', () => {
+    const muted = { ...INITIAL_RECIPROCITY, unansweredStreak: 2 };
+    const followup = evaluateUtility(withCandidate({ reciprocity: muted }));
+    expect(followup.kind).toBe('none');
+    if (followup.kind === 'none') expect(followup.reason).toBe('intent_muted');
+
+    // `fulfillment` is a promise to the user: a streak does not silence it.
+    const fulfillment = evaluateUtility(
+      withCandidate({
+        reciprocity: muted,
+        subject: {
+          kind: 'candidate',
+          candidate: candidate({ intent: 'fulfillment' }),
+          rule: decision().intents.fulfillment,
+          prior: 0.9,
+        },
+      }),
+    );
+    expect(fulfillment.kind).toBe('send');
+  });
+
+  it('is still refused outright by a hard guardrail', () => {
+    // Quiet hours: 18:30 in UTC is fine, so move the clock into the window.
+    const verdict = evaluateUtility(withCandidate({ now: at(2, 0) }));
+    expect(verdict.kind).toBe('none');
+    if (verdict.kind === 'none') expect(verdict.reason).toBe('veto:quiet_hours');
+  });
+
+  it('sinks below its own threshold when the learned prior is low', () => {
+    const verdict = evaluateUtility(
+      withCandidate({
+        subject: {
+          kind: 'candidate',
+          candidate: candidate(),
+          rule: decision().intents.followup,
+          prior: 0.1,
+        },
+      }),
+    );
+    expect(verdict.kind).toBe('wait');
+  });
+
+  it('records the candidate and its value in the breakdown', () => {
+    const verdict = evaluateUtility(withCandidate());
+    if (verdict.kind !== 'send') throw new Error('expected a send');
+    expect(verdict.breakdown.candidateId).toBe('cand-1');
+    expect(verdict.breakdown.intent).toBe('followup');
+    expect(verdict.breakdown.value).toBeCloseTo(0.9 * 0.8, 5);
+  });
+});

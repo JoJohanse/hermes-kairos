@@ -10,7 +10,15 @@ import {
   type ProactiveChatConfig,
 } from './config.js';
 import { buildContextBundle } from './context.js';
+import { CandidateStore, IntentSendLog, OpenLoopStore } from './candidates.js';
 import { DelayedQueue } from './delayed-queue.js';
+import {
+  buildDigestRequest,
+  DigestScheduler,
+  parseDigest,
+  type DigestInput,
+  type ParsedDigest,
+} from './digest.js';
 import {
   applyUserMessageCoupling,
   clampEmotionState,
@@ -22,25 +30,35 @@ import {
   isEmotionState,
 } from './emotion.js';
 import { Heartbeat } from './heartbeat.js';
+import { IntentPriorStore } from './intent.js';
 import { JevAuditLog, type JevAuditSink } from './jev-audit.js';
 import type { JsonlFs } from './jsonl-log.js';
 import {
   OutcomesLog,
   OutcomeTracker,
   pendingDeliveries,
+  type AnnotatedOutcomeEvent,
   type DeliveredOutcomeEvent,
   type OutcomeResolvedPayload,
   type OutcomesSink,
+  type ResolvedOutcomeEvent,
 } from './outcomes.js';
+
+/** Narrow an outcome line to a `delivered` record. */
+function isDeliveredEvent(event: { type?: string }): event is DeliveredOutcomeEvent {
+  return event.type === 'delivered';
+}
 import { PolicyShadowLog, type PolicyShadowSink } from './policy-shadow.js';
 import { ReciprocityStore } from './reciprocity.js';
 import { SendLog } from './sends.js';
 import {
+  LAST_OUTREACH_TEXT_MAX_CHARS,
   isProactivePersistedSession,
   PROACTIVE_CHAT_SNAPSHOT_VERSION,
   PROACTIVE_CHAT_SNAPSHOT_VERSION_V1,
   type EmotionState,
   type HeldStub,
+  type OutreachCandidate,
   type ProactiveChatSnapshot,
   type ProactiveChatSnapshotAny,
   type ProactiveDeliveryHandler,
@@ -176,6 +194,16 @@ export class ProactiveChatPlugin implements Plugin {
   readonly #shadowOption: PolicyShadowSink | undefined;
   /** Per-session reciprocity state; survives re-init only through the snapshot. */
   readonly #reciprocity = new ReciprocityStore();
+  /** Phase 2: digest proposals, their lifecycle, and the intent bookkeeping. */
+  readonly #candidates = new CandidateStore();
+  readonly #openLoops = new OpenLoopStore();
+  readonly #intentPriors = new IntentPriorStore();
+  readonly #intentSends = new IntentSendLog();
+  readonly #lastOutreach = new Map<string, { text: string; at: number }>();
+  /** Debounced digest scheduling, one pending per session. */
+  #digestScheduler: DigestScheduler | undefined;
+  /** Sessions whose digest is running, so a tick never doubles one. */
+  readonly #digestInFlight = new Set<string>();
 
   constructor(options: ProactiveChatPluginOptions = {}) {
     this.#nowFn = options.now ?? (() => Date.now());
@@ -233,11 +261,20 @@ export class ProactiveChatPlugin implements Plugin {
     // the session, and a live subscription would double-apply message coupling.
     this.#sends.clear();
     this.#reciprocity.clear();
+    this.#candidates.clear();
+    this.#openLoops.clear();
+    this.#intentPriors.clear();
+    this.#intentSends.clear();
+    this.#lastOutreach.clear();
+    this.#digestInFlight.clear();
     this.#unsubscribeMessage?.();
     this.#unsubscribeMessage = undefined;
     const onWarn = this.#onWarn ?? defaultConfigWarn;
     const config = resolveProactiveChatConfig(ctx.config['proactiveChat'], { onWarn });
     this.#config = config;
+    this.#digestScheduler = new DigestScheduler({
+      debounceMinutes: config.digest.debounceMinutes,
+    });
     this.#emotionStore = new EmotionStore({
       now: this.#nowFn,
       config: config.emotion,
@@ -314,6 +351,37 @@ export class ProactiveChatPlugin implements Plugin {
         get: (sessionId) => reciprocity.get(sessionId),
         set: (sessionId, state) => reciprocity.set(sessionId, state),
       },
+      candidates: {
+        select: (sessionId, priors, atMs, thresholds, blocked) =>
+          this.#candidates.select(sessionId, priors, atMs, thresholds, blocked),
+        applyGateAnswer: (sessionId, id, answer, atMs, baseIntervalMs) =>
+          this.#candidates.applyGateAnswer(sessionId, id, answer, atMs, baseIntervalMs),
+        markSent: (sessionId, id) => this.#candidates.markSent(sessionId, id),
+        markResolved: (sessionId) => this.#candidates.markResolved(sessionId),
+        prune: (atMs) => {
+          this.#candidates.prune(atMs);
+          this.#openLoops.prune(atMs);
+        },
+      },
+      intentPriors: {
+        get: (sessionId, intent, fallback) => this.#intentPriors.get(sessionId, intent, fallback),
+        update: (sessionId, intent, target, fallbackPrior, alpha) =>
+          this.#intentPriors.update(sessionId, intent, target, fallbackPrior, alpha),
+        all: (sessionId) => this.#intentPriors.all(sessionId),
+      },
+      intentSends: {
+        counts: (sessionId, intent, atMs) => this.#intentSends.counts(sessionId, intent, atMs),
+        record: (sessionId, intent, atMs) => this.#intentSends.record(sessionId, intent, atMs),
+      },
+      lastOutreach: {
+        get: (sessionId) => this.#lastOutreach.get(sessionId),
+        set: (sessionId, text, at) => {
+          this.#lastOutreach.set(sessionId, {
+            text: text.slice(0, LAST_OUTREACH_TEXT_MAX_CHARS),
+            at,
+          });
+        },
+      },
       ...(shadowEnabled
         ? {
             shadow:
@@ -353,6 +421,14 @@ export class ProactiveChatPlugin implements Plugin {
     this.#outcomesTracker = undefined;
     this.#sends.clear();
     this.#reciprocity.clear();
+    this.#candidates.clear();
+    this.#openLoops.clear();
+    this.#intentPriors.clear();
+    this.#intentSends.clear();
+    this.#lastOutreach.clear();
+    this.#digestInFlight.clear();
+    this.#digestScheduler?.clearAll();
+    this.#digestScheduler = undefined;
     this.#ctx = undefined;
     this.#config = undefined;
     this.#storage = undefined;
@@ -367,15 +443,29 @@ export class ProactiveChatPlugin implements Plugin {
   #buildOutcomeTracker(ctx: PluginContext, config: ProactiveChatConfig): OutcomeTracker {
     let sink: OutcomesSink;
     let initialDelivered: DeliveredOutcomeEvent[];
+    let initialAnnotated: AnnotatedOutcomeEvent[] | undefined;
+    let resolvedForSeeding: ResolvedOutcomeEvent[] | undefined;
+    let deliveredForSeeding: DeliveredOutcomeEvent[] | undefined;
     if (this.#outcomesOption) {
       sink = this.#outcomesOption;
       initialDelivered = [];
     } else {
       const log = new OutcomesLog({ dataDir: ctx.storage.dataDir, fs: this.#outcomesFsOption });
       sink = log;
-      initialDelivered = pendingDeliveries(log.read());
+      const events = log.read();
+      initialDelivered = pendingDeliveries(events);
+      // Replayed so a restart cannot re-label a delivery the digest already read,
+      // and so a resolution that landed just before the restart is still
+      // labelable afterwards (a lost label can be a lost `negative`).
+      initialAnnotated = events.filter(
+        (event): event is AnnotatedOutcomeEvent => event.type === 'annotated',
+      );
+      resolvedForSeeding = events.filter(
+        (event): event is ResolvedOutcomeEvent => event.type === 'resolved',
+      );
+      deliveredForSeeding = events.filter(isDeliveredEvent);
     }
-    return new OutcomeTracker({
+    const tracker = new OutcomeTracker({
       sink,
       engagementWindowMs: config.outcomes.engagementWindowHours * 60 * 60 * 1000,
       now: this.#nowFn,
@@ -388,8 +478,26 @@ export class ProactiveChatPlugin implements Plugin {
         });
         ctx.eventBus.emit('outcome:resolved', payload);
       },
+      emitAnnotated: (payload) => {
+        this.#heartbeatModule?.applyReactionLabel(
+          payload.sessionId,
+          payload.reaction,
+          payload.intent,
+          payload.latencyMs,
+          this.#nowFn(),
+        );
+        ctx.eventBus.emit('outcome:annotated', payload);
+      },
       initialDelivered,
+      ...(initialAnnotated === undefined ? {} : { initialAnnotated }),
     });
+    // A resolution that landed just before a restart is still labelable: without
+    // this the pending-label queue starts empty and that outcome can never be
+    // annotated — including a `negative`, the only automatic mute signal.
+    if (resolvedForSeeding !== undefined && deliveredForSeeding !== undefined) {
+      tracker.seedAnnotationQueue(resolvedForSeeding, deliveredForSeeding);
+    }
+    return tracker;
   }
 
   /** Whether a delivery for the session is still awaiting the user's answer. */
@@ -404,6 +512,29 @@ export class ProactiveChatPlugin implements Plugin {
     if (!config || !store || this.#stopped) return;
     if (typeof payload !== 'object' || payload === null) return;
     const message = (payload as { message?: Message }).message;
+    if (message === undefined) return;
+    // The host composed and spoke an outreach in delegate mode. This is the only
+    // writer of `lastOutreach` on that path — `self` mode records its own send
+    // directly — and without it the next brief cannot say "do not repeat" and the
+    // digest has nothing to label, so a `negative` could never be detected.
+    if (
+      message.role === 'agent' &&
+      message.metadata?.origin === 'outreach' &&
+      message.content !== ''
+    ) {
+      this.#lastOutreach.set(message.sessionId, {
+        text: message.content.slice(0, LAST_OUTREACH_TEXT_MAX_CHARS),
+        at: message.timestamp,
+      });
+    }
+    // A finished host turn schedules a digest, but only a `reply` with a user
+    // side: our own outreach turns carry no conversation to summarise, and a
+    // content-less `unknown` marker carries nothing at all. This runs before the
+    // user-role filter below because a turn-end is an `agent` message.
+    if (this.#isTurnEnd(message)) {
+      this.#digestScheduler?.noteTurnEnd(message.sessionId, this.#nowFn());
+      return;
+    }
     // Pin: only a USER message resolves a pending delivery. The agent messages
     // this plugin itself appends (self delivery) also emit `message:appended`,
     // but must never mark the plugin's own outreach as engaged — hence the role
@@ -426,6 +557,18 @@ export class ProactiveChatPlugin implements Plugin {
     this.#heartbeatModule?.noteUserPresence(message.sessionId);
     // What the gate reads first has just changed: its earlier verdict is stale.
     this.#heartbeatModule?.forgetGateVerdict(message.sessionId);
+    // A user message pushes a not-yet-run digest forward, so a burst of turns
+    // collapses into one summary (design doc §6.2.3).
+    this.#digestScheduler?.noteUserMessage(message.sessionId, this.#nowFn());
+  }
+
+  /**
+   * A host turn finished (`turn-end`). Only a `reply` with a user side schedules
+   * a digest: our own outreach turns carry no conversation to summarise, and a
+   * content-less `unknown` marker carries nothing at all.
+   */
+  #isTurnEnd(message: Message): boolean {
+    return message.role === 'agent' && message.metadata?.origin === 'reply';
   }
 
   /**
@@ -450,6 +593,20 @@ export class ProactiveChatPlugin implements Plugin {
     if (!config.enabled) return;
 
     const now = this.#nowFn();
+    // Digests run before the session loop, and only for sessions whose debounce
+    // has elapsed: they are content signals, never sending decisions, so they
+    // must not sit between a veto and the work a tick already does.
+    //
+    // The `score` policy is excluded outright, not merely by config default: the
+    // digest writes emotion and candidate text, and `score`'s promise is that the
+    // default deployment is byte-identical to the pre-policy plugin. An operator
+    // who wants digests under `score` would be opting into a different product —
+    // that is phase 4's decision, not a config flag.
+    if (config.digest.enabled && config.decision.policy !== 'score') {
+      await this.#runDueDigests(now);
+    }
+    if (this.#stopped) return;
+
     for (const session of ctx.sessions.list()) {
       if (this.#stopped) return;
       await this.#heartbeatModule?.tick(session, now);
@@ -460,6 +617,141 @@ export class ProactiveChatPlugin implements Plugin {
     if (config.persistence.enabled && interval > 0 && this.#heartbeatTicks % interval === 0) {
       this.#save();
     }
+  }
+
+  /**
+   * Run every digest whose debounce has elapsed.
+   *
+   * One session at a time, and each is dropped from the queue before the call so
+   * a slow or failing digest cannot run twice on overlapping ticks. A failure
+   * simply produces no digest: the policy's `resume` fallback is unaffected, and
+   * there is no retry (design doc §6.2.3).
+   */
+  async #runDueDigests(now: number): Promise<void> {
+    const scheduler = this.#digestScheduler;
+    const ctx = this.#ctx;
+    if (scheduler === undefined || ctx === undefined) return;
+    for (const sessionId of scheduler.due(now)) {
+      if (this.#stopped) return;
+      if (this.#digestInFlight.has(sessionId)) continue;
+      const session = ctx.sessions.get(sessionId);
+      if (session === undefined) {
+        // The session is gone: its pending digest has nothing to summarise.
+        scheduler.clear(sessionId);
+        continue;
+      }
+      scheduler.clear(sessionId);
+      this.#digestInFlight.add(sessionId);
+      try {
+        await this.#runDigest(session.id, now);
+      } finally {
+        this.#digestInFlight.delete(sessionId);
+      }
+    }
+  }
+
+  /**
+   * Ask the model for one digest and fold in whatever validated.
+   *
+   * Runs entirely outside `Heartbeat.tick`, so the "a vetoed tick spends zero
+   * LLM calls" invariant is untouched: a digest happens only for a session whose
+   * host turn has already finished, and it never sends.
+   */
+  async #runDigest(sessionId: string, now: number): Promise<void> {
+    const ctx = this.#ctx;
+    const config = this.#config;
+    const emotionStore = this.#emotionStore;
+    const tracker = this.#outcomesTracker;
+    if (ctx === undefined || config === undefined || emotionStore === undefined) return;
+    if (this.#stopped) return;
+
+    const session = ctx.sessions.get(sessionId);
+    if (session === undefined) return;
+
+    // Only a transcript that actually holds a user message is worth summarising;
+    // a host with no `post_llm_call` produces turn-ends with no user side.
+    const userMessages = session.messages.filter((message) => message.role === 'user');
+    if (userMessages.length === 0) return;
+
+    const history = session.messages.slice(-config.digest.historyMessages);
+    const lastOutreach = this.#lastOutreach.get(sessionId);
+    const repliesSinceOutreach =
+      lastOutreach === undefined
+        ? []
+        : session.messages.filter(
+            (message) => message.role === 'user' && message.timestamp >= lastOutreach.at,
+          );
+    const target = tracker?.annotationTarget(sessionId);
+    const input: DigestInput = {
+      sessionId,
+      history,
+      ...(lastOutreach === undefined ? {} : { lastOutreachText: lastOutreach.text }),
+      repliesSinceOutreach,
+      emotion: emotionStore.get(sessionId, now),
+      canLabelReaction: lastOutreach !== undefined && target !== undefined,
+    };
+
+    const request = buildDigestRequest(input, config.digest);
+    let content: string;
+    try {
+      const completion = await ctx.llm.complete(request);
+      content = completion.content;
+    } catch {
+      // No retry: this conversation segment simply has no digest.
+      return;
+    }
+    if (this.#stopped) return;
+
+    const parsed = parseDigest(content, input, {
+      now,
+      config: config.digest,
+      intents: config.decision.intents,
+    });
+    if (parsed === undefined) return;
+    this.#applyDigest(sessionId, parsed, input, now);
+  }
+
+  /** Fold a validated digest into the stores. */
+  #applyDigest(sessionId: string, digest: ParsedDigest, input: DigestInput, now: number): void {
+    const config = this.#config;
+    if (config === undefined) return;
+
+    // Open loops are **replaced** (the digest's view of the conversation is the
+    // current one); candidates are **merged**, de-duplicated by
+    // `(intent, reason)` and capped. Merging matters because an earlier
+    // candidate may still be parked or not yet due, and re-digesting the same
+    // conversation must not resurrect or double it. Both are pruned right after.
+    this.#candidates.add(sessionId, digest.candidates);
+    this.#openLoops.replace(sessionId, digest.openLoops);
+    this.#candidates.prune(now);
+    this.#openLoops.prune(now);
+
+    // A reaction label refines the outcome it refers to. The target is fetched
+    // again (not reused) so a delivery resolved while the model was running is
+    // still the one that gets labelled.
+    const tracker = this.#outcomesTracker;
+    if (digest.reaction !== undefined && tracker !== undefined) {
+      const target = tracker.annotationTarget(sessionId);
+      if (target !== undefined) tracker.annotate(sessionId, target.refDeliveredAt, digest.reaction);
+    }
+
+    // The digest's tone read nudges the persisted emotion state. Weighted low on
+    // purpose: emotion is a tone layer here, not a scheduling input (design doc
+    // §6.2.5), so the evolved state stays the dominant term.
+    if (digest.emotion !== undefined) {
+      const store = this.#emotionStore;
+      if (store !== undefined) {
+        const current = store.get(sessionId, now);
+        store.set(sessionId, {
+          valence: current.valence * 0.7 + digest.emotion.valence * 0.3,
+          arousal: current.arousal * 0.7 + digest.emotion.arousal * 0.3,
+          socialNeed: current.socialNeed * 0.7 + digest.emotion.socialNeed * 0.3,
+        });
+      }
+    }
+    // `input` is only read for its evidence ids during validation; the stores
+    // above already hold the accepted items.
+    void input;
   }
 
   /**
@@ -515,6 +807,19 @@ export class ProactiveChatPlugin implements Plugin {
       // outcomes have shaped this session yet, and it was last written at the
       // snapshot's own timestamp.
       if (raw.reciprocity !== undefined) this.#reciprocity.restore(sessionId, raw.reciprocity);
+
+      // Phase-2 fields (additive to schema version 2; absent in a v1 or phase-1
+      // file, and every one of them defaults to "nothing learned yet").
+      this.#candidates.restore(sessionId, raw.candidates);
+      this.#openLoops.restore(sessionId, raw.openLoops);
+      this.#intentPriors.restore(sessionId, raw.intentPriors);
+      this.#intentSends.restore(sessionId, raw.intentSends, now);
+      if (raw.lastOutreachText !== undefined && raw.lastOutreachText !== '') {
+        this.#lastOutreach.set(sessionId, {
+          text: raw.lastOutreachText.slice(0, LAST_OUTREACH_TEXT_MAX_CHARS),
+          at: raw.lastOutreachAt ?? now,
+        });
+      }
     }
   }
 
@@ -537,11 +842,20 @@ export class ProactiveChatPlugin implements Plugin {
         ? new Set(ctx.sessions.list().map((session) => session.id))
         : undefined;
       const sessions: Record<string, ProactivePersistedSession> = {};
+      // Expired candidates and open loops are pruned before saving, so the
+      // snapshot only ever carries proposals that can still fire (§6.5.2).
+      this.#candidates.prune(now);
+      this.#openLoops.prune(now);
       const ids = new Set<string>([
         ...store.sessions(),
         ...this.#sends.sessionIds(),
         ...queue.sessions(),
         ...this.#reciprocity.sessions(),
+        ...this.#candidates.sessions(),
+        ...this.#openLoops.sessions(),
+        ...this.#intentPriors.sessions(),
+        ...this.#intentSends.sessions(),
+        ...this.#lastOutreach.keys(),
       ]);
       for (const sessionId of ids) {
         if (liveIds && !liveIds.has(sessionId)) continue;
@@ -551,13 +865,23 @@ export class ProactiveChatPlugin implements Plugin {
         const sends = this.#sends.recent(sessionId, now);
         const held = [...queue.entries(sessionId)];
         const hasReciprocity = !this.#reciprocity.isPristine(sessionId);
+        const candidates = this.#candidates.serialize(sessionId);
+        const openLoops = this.#openLoops.serialize(sessionId);
+        const intentPriors = this.#intentPriors.serialize(sessionId);
+        const intentSends = this.#intentSends.serialize(sessionId, now);
+        const lastOutreach = this.#lastOutreach.get(sessionId);
         // Drop entries that carry no signal: a pristine-default emotion with no
-        // sends, no held stubs and a cold-start reciprocity is indistinguishable
-        // from a fresh session.
+        // sends, no held stubs, a cold-start reciprocity and no phase-2 state is
+        // indistinguishable from a fresh session.
         if (
           held.length === 0 &&
           sends.length === 0 &&
           !hasReciprocity &&
+          candidates === undefined &&
+          openLoops === undefined &&
+          intentPriors === undefined &&
+          intentSends === undefined &&
+          lastOutreach === undefined &&
           isDefaultEmotion(emotion)
         ) {
           continue;
@@ -568,6 +892,13 @@ export class ProactiveChatPlugin implements Plugin {
           sends,
           queue: held,
           ...(reciprocity === undefined || !hasReciprocity ? {} : { reciprocity }),
+          ...(candidates === undefined ? {} : { candidates }),
+          ...(openLoops === undefined ? {} : { openLoops }),
+          ...(intentPriors === undefined ? {} : { intentPriors }),
+          ...(intentSends === undefined ? {} : { intentSends }),
+          ...(lastOutreach === undefined
+            ? {}
+            : { lastOutreachText: lastOutreach.text, lastOutreachAt: lastOutreach.at }),
           lastSeenAt: now,
         };
       }

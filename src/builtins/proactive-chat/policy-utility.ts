@@ -28,6 +28,7 @@ import {
 } from './decision.js';
 import type { ConversationClocks } from './clocks.js';
 import { userAbsenceMs, userSideActivityAt } from './clocks.js';
+import { candidateValue, intentQuotaAllows } from './intent.js';
 import {
   isMutedAt,
   resumeMuted,
@@ -36,10 +37,32 @@ import {
   type ReciprocityState,
   type SilenceThresholdConfig,
 } from './reciprocity.js';
-import type { ProactiveDecisionConfig } from './types.js';
+import type {
+  OutreachCandidate,
+  OutreachIntent,
+  ProactiveDecisionConfig,
+  ProactiveIntentRuleConfig,
+} from './types.js';
 
-/** Intent this policy can send in phase 1. */
-export type UtilityIntent = 'resume';
+/** Intent this policy can send: phase 1's fallback plus phase 2's candidates. */
+export type UtilityIntent = OutreachIntent;
+
+/**
+ * What is being considered this tick.
+ *
+ * `resume` is the phase-1 fallback and keeps its own branch untouched (no
+ * candidate, no intent quota, no freshness); a ranked `candidate` carries the
+ * digest's intent and the rule that governs it.
+ */
+export type UtilitySubject =
+  | { kind: 'resume' }
+  | {
+      kind: 'candidate';
+      candidate: OutreachCandidate;
+      rule: ProactiveIntentRuleConfig;
+      /** Learned response prior for this intent. */
+      prior: number;
+    };
 
 /** Knobs for {@link evaluateUtility}. */
 export interface UtilityPolicyConfig {
@@ -73,14 +96,25 @@ export interface UtilityInput {
    * waits: with the previous one unresolved there is no evidence yet about
    * whether this user wants to be written to, and asking twice in one silence
    * episode is exactly the behaviour D1 exists to prevent.
+   *
+   * Sends of a *candidate* intent are not blocked by this: a deliberate follow-up
+   * about something the user asked for is not a second greeting, and the intent's
+   * own quota already bounds it.
    */
   openOutreach?: boolean;
+  /**
+   * The ranked candidate the tick is considering. Absent means the phase-1
+   * `resume` path, which is byte-identical to phase 1.
+   */
+  subject?: UtilitySubject;
+  /** Sends of the subject's intent in the trailing day and week (quota check). */
+  intentSends?: { today: number; week: number };
 }
 
 /** What the policy decided, with the arithmetic behind it. */
 export interface UtilityBreakdown {
   intent: UtilityIntent;
-  /** Ranking value of the candidate. Always 1 for `resume` in phase 1. */
+  /** Ranking value of the subject: 1 for `resume`, the candidate's value otherwise. */
   value: number;
   timeFitness: number;
   sendBudget: number;
@@ -91,6 +125,8 @@ export interface UtilityBreakdown {
   lookaheadAt: number | undefined;
   silenceMinutes: number;
   silenceThresholdMinutes: number;
+  /** The candidate considered, when this was not the fallback greeting. */
+  candidateId?: string;
 }
 
 /** Result of one utility evaluation. */
@@ -103,6 +139,10 @@ export type UtilityDecision =
       reason: string;
       utility: number;
       breakdown: UtilityBreakdown;
+      /** The candidate being sent, when this was not the fallback greeting. */
+      candidate?: OutreachCandidate;
+      /** The rule that governed the subject (absent for `resume`). */
+      rule?: ProactiveIntentRuleConfig;
     };
 
 /** The default `utility` slice. */
@@ -186,8 +226,13 @@ function timeQuality(atMs: number, input: UtilityInput, sendBudget: number): num
  * Evaluate the policy for one session at `now`.
  *
  * Order matters and is the contract: hard constraints first (a veto returns
- * `none` before any arithmetic that could send), then the intent's timing
+ * `none` before any arithmetic that could send), then the subject's timing
  * condition, then the utility comparison.
+ *
+ * Two subjects exist. Without one the phase-1 `resume` path runs verbatim (a
+ * silence greeting once the adaptive threshold is crossed). With a candidate
+ * the same arithmetic runs against that candidate's intent: its own threshold,
+ * its own quota, its own expiry, and value = priority × prior × freshness.
  */
 export function evaluateUtility(input: UtilityInput): UtilityDecision {
   const { now, clocks, reciprocity, silence, decision } = input;
@@ -198,6 +243,15 @@ export function evaluateUtility(input: UtilityInput): UtilityDecision {
 
   // 2. Negative feedback still silences the session outright.
   if (isMutedAt(reciprocity, now)) return { kind: 'none', reason: 'muted' };
+
+  return input.subject === undefined || input.subject.kind === 'resume'
+    ? evaluateResume(input)
+    : evaluateCandidate(input, input.subject);
+}
+
+/** The phase-1 fallback: a silence greeting, unchanged from phase 1. */
+function evaluateResume(input: UtilityInput): UtilityDecision {
+  const { now, clocks, reciprocity, silence, decision } = input;
 
   // 3. `resume` is a silence greeting: too many unanswered ones end the episode,
   //    and one still awaiting an answer blocks the next.
@@ -221,30 +275,16 @@ export function evaluateUtility(input: UtilityInput): UtilityDecision {
   const utility = timeFitness * sendBudget;
   const threshold = decision.sendThreshold;
 
-  // 6. Lookahead: wait when a materially better moment is within reach.
-  const horizonMs = Math.max(0, input.utility.lookaheadMinutes) * MINUTE_MS;
-  let lookaheadBest = utility;
-  let lookaheadAt: number | undefined;
-  for (let offset = 15 * MINUTE_MS; offset <= horizonMs; offset += 15 * MINUTE_MS) {
-    const candidate = timeQuality(now + offset, input, sendBudget);
-    if (candidate > lookaheadBest) {
-      lookaheadBest = candidate;
-      lookaheadAt = now + offset;
-    }
-  }
-
-  const breakdown: UtilityBreakdown = {
+  const { breakdown, lookaheadBest } = buildBreakdown(input, {
     intent: 'resume',
     value: 1,
     timeFitness,
     sendBudget,
     utility,
     threshold,
-    lookaheadBest,
-    lookaheadAt,
-    silenceMinutes: Number.isFinite(absenceMs) ? absenceMs / MINUTE_MS : Number.POSITIVE_INFINITY,
-    silenceThresholdMinutes: thresholdMs / MINUTE_MS,
-  };
+    absenceMs,
+    thresholdMs,
+  });
 
   if (utility < threshold) {
     return { kind: 'wait', reason: 'below_threshold', breakdown };
@@ -254,4 +294,124 @@ export function evaluateUtility(input: UtilityInput): UtilityDecision {
     return { kind: 'wait', reason: 'better_moment_ahead', breakdown };
   }
   return { kind: 'send', intent: 'resume', reason: 'best_moment', utility, breakdown };
+}
+
+/**
+ * A ranked candidate from the digest.
+ *
+ * Unlike `resume`, its timing condition is its own window (`notBefore` ..
+ * `expireAt`) rather than the adaptive silence threshold: the user asked for
+ * this, so waiting for them to go silent would be exactly wrong. What still
+ * applies is every hard guardrail, the session mute, the intent's muteability
+ * under a consecutive-unanswered streak, and the intent's quota.
+ */
+function evaluateCandidate(
+  input: UtilityInput,
+  subject: Extract<UtilitySubject, { kind: 'candidate' }>,
+): UtilityDecision {
+  const { now, clocks, reciprocity, silence, decision } = input;
+  const { candidate, rule } = subject;
+
+  if (now < candidate.notBefore) return { kind: 'none', reason: 'not_due' };
+  if (now >= candidate.expireAt) return { kind: 'none', reason: 'expired' };
+  // A consecutive-unanswered streak silences only the intents that are allowed
+  // to be silenced: a promised follow-up (`fulfillment`) is never muted by it.
+  if (
+    rule.muteable &&
+    reciprocity.unansweredStreak >= Math.max(1, silence.maxUnanswered)
+  ) {
+    return { kind: 'none', reason: 'intent_muted' };
+  }
+  const counts = input.intentSends ?? { today: 0, week: 0 };
+  if (!intentQuotaAllows(rule, counts.today, counts.week)) {
+    return { kind: 'none', reason: 'intent_quota' };
+  }
+
+  const sendBudget = Math.max(0.1, 1 - input.sentThisHour / Math.max(1, decision.maxPerHour));
+  const timeFitness = timeQuality(now, input, 1);
+  const value = candidateValue(candidate, subject.prior, now);
+  const utility = value * timeFitness * sendBudget;
+  const threshold = rule.threshold;
+  const absenceMs = userAbsenceMs(clocks, now);
+  const thresholdMs = silenceThresholdMs(reciprocity, silence);
+
+  const { breakdown, lookaheadBest } = buildBreakdown(input, {
+    intent: candidate.intent,
+    value,
+    timeFitness,
+    sendBudget,
+    utility,
+    threshold,
+    absenceMs,
+    thresholdMs,
+    candidateId: candidate.id,
+  });
+
+  if (utility < threshold) {
+    return { kind: 'wait', reason: 'below_threshold', breakdown };
+  }
+  if (lookaheadBest - utility > input.utility.margin) {
+    return { kind: 'wait', reason: 'better_moment_ahead', breakdown };
+  }
+  return {
+    kind: 'send',
+    intent: candidate.intent,
+    reason: 'best_moment',
+    utility,
+    breakdown,
+    candidate,
+    rule,
+  };
+}
+
+/** Assemble the breakdown and run the shared lookahead. */
+function buildBreakdown(
+  input: UtilityInput,
+  values: {
+    intent: UtilityIntent;
+    value: number;
+    timeFitness: number;
+    sendBudget: number;
+    utility: number;
+    threshold: number;
+    absenceMs: number;
+    thresholdMs: number;
+    candidateId?: string;
+  },
+): { breakdown: UtilityBreakdown; lookaheadBest: number } {
+  const { now } = input;
+  const horizonMs = Math.max(0, input.utility.lookaheadMinutes) * MINUTE_MS;
+  let lookaheadBest = values.utility;
+  let lookaheadAt: number | undefined;
+  for (let offset = 15 * MINUTE_MS; offset <= horizonMs; offset += 15 * MINUTE_MS) {
+    // The candidate's value decays with age; compare the *whole* future utility,
+    // not only the moment quality, so an expiring candidate does not wait.
+    const futureQuality = timeQuality(now + offset, input, values.sendBudget);
+    const futureValue =
+      input.subject === undefined || input.subject.kind === 'resume'
+        ? values.value
+        : candidateValue(input.subject.candidate, input.subject.prior, now + offset);
+    const candidate = futureValue * futureQuality;
+    if (candidate > lookaheadBest) {
+      lookaheadBest = candidate;
+      lookaheadAt = now + offset;
+    }
+  }
+
+  const breakdown: UtilityBreakdown = {
+    intent: values.intent,
+    value: values.value,
+    timeFitness: values.timeFitness,
+    sendBudget: values.sendBudget,
+    utility: values.utility,
+    threshold: values.threshold,
+    lookaheadBest,
+    lookaheadAt,
+    silenceMinutes: Number.isFinite(values.absenceMs)
+      ? values.absenceMs / MINUTE_MS
+      : Number.POSITIVE_INFINITY,
+    silenceThresholdMinutes: values.thresholdMs / MINUTE_MS,
+    ...(values.candidateId === undefined ? {} : { candidateId: values.candidateId }),
+  };
+  return { breakdown, lookaheadBest };
 }

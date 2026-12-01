@@ -141,6 +141,43 @@ export function applyUserPresence(state: ReciprocityState): ReciprocityState {
   return { ...state, unansweredStreak: 0 };
 }
 
+/**
+ * Refine the response average with a *reaction* label from the digest
+ * (design doc §6.3.4).
+ *
+ * The resolution itself already moved `engageEwma` and the streak when the
+ * outcome line was written; the label adds what the timing could not express —
+ * a fast reply that was plainly annoyed, or a late one that was clearly warm.
+ * So this only re-targets the average: it never counts the delivery a second
+ * time (`resolvedCount` and the streak are untouched). `negative` additionally
+ * starts the mute at the label, since that is when we learned of it.
+ */
+export function applyReaction(
+  state: ReciprocityState,
+  reaction: 'positive' | 'neutral' | 'dismissive' | 'negative',
+  targetAtResolution: number,
+  now: number,
+  config: ReciprocityConfig,
+): ReciprocityState {
+  const alpha = Math.min(1, Math.max(0, config.ewmaAlpha));
+  const target =
+    reaction === 'positive'
+      ? 1
+      : reaction === 'neutral'
+        ? targetAtResolution
+        : reaction === 'dismissive'
+          ? 0.2
+          : 0;
+  return {
+    ...state,
+    engageEwma: state.engageEwma * (1 - alpha) + target * alpha,
+    mutedUntil:
+      reaction === 'negative' && config.negativeCooldownMs > 0
+        ? Math.max(state.mutedUntil ?? 0, now + config.negativeCooldownMs)
+        : state.mutedUntil,
+  };
+}
+
 /** Configuration of the adaptive threshold (design doc §6.4.2). */
 export interface SilenceThresholdConfig {
   /** Threshold at the neutral prior (`engageEwma === 0.5`). */

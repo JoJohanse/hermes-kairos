@@ -39,11 +39,21 @@ import { GateMemo, gateFingerprint, type GateVerdict } from './gate-memo.js';
 import type { GateProvider, JevAuditEntry, JevAuditSink, JevAuditTickUsage } from './jev-audit.js';
 import type { DeliveredOutcomeEvent, OutcomeGateMode, OutcomeResolution } from './outcomes.js';
 import type { PolicyShadowSink } from './policy-shadow.js';
-import { evaluateUtility, countSends, type UtilityBreakdown, type UtilityDecision } from './policy-utility.js';
+import {
+  evaluateUtility,
+  countSends,
+  type UtilityBreakdown,
+  type UtilityDecision,
+  type UtilitySubject,
+} from './policy-utility.js';
+import { buildOutreachBrief } from './brief.js';
+import { intentMuted, intentQuotaAllows } from './intent.js';
 import {
   applyOutcome,
+  applyReaction,
   applyUserPresence,
   INITIAL_RECIPROCITY,
+  outcomeTarget,
   type ReciprocityState,
   type SilenceThresholdConfig,
 } from './reciprocity.js';
@@ -58,6 +68,8 @@ import type {
   DecisionOutcome,
   EmotionState,
   HeldStub,
+  OutreachCandidate,
+  OutreachIntent,
   ProactiveChatResolvedConfig,
   ProactiveDelegateEvent,
   ProactiveDelegateFailedEvent,
@@ -153,6 +165,55 @@ export interface HeartbeatDeps {
   };
   /** Optional `utility-shadow` sink: what the utility policy would have sent. */
   shadow?: PolicyShadowSink;
+  /**
+   * Phase-2 candidate layer: the digest's proposals and the per-intent send log.
+   * Absent means the phase-1 behaviour — `resume` only, no candidate ranking, no
+   * intent quotas — which is what a bare `Heartbeat` (tests, `sim`) gets unless
+   * it opts in.
+   */
+  candidates?: {
+    /** The best selectable candidate for the session at `now`. */
+    select(
+      sessionId: string,
+      priors: Readonly<Record<string, number>>,
+      now: number,
+      thresholds?: Readonly<Record<string, number>>,
+      blocked?: ReadonlySet<string>,
+    ): OutreachCandidate | undefined;
+    /** Fold the gate's answer back into the candidate. */
+    applyGateAnswer(
+      sessionId: string,
+      id: string,
+      answer: 'defer' | 'silent',
+      now: number,
+      baseIntervalMs: number,
+    ): void;
+    /** Mark the candidate sent (a delivery happened). */
+    markSent(sessionId: string, id: string): void;
+    /** Mark every sent candidate resolved (an outcome landed). */
+    markResolved(sessionId: string): void;
+    /** Drop expired and finished candidates. */
+    prune(now: number): void;
+  };
+  /** Learned per-intent priors, so ranking is per session and per intent. */
+  intentPriors?: {
+    get(sessionId: string, intent: OutreachIntent, fallback: number): number;
+    update(sessionId: string, intent: OutreachIntent, target: number, fallbackPrior: number, alpha: number): void;
+    all(sessionId: string): Record<string, number>;
+  };
+  /** Per-intent send timestamps, backing the hard per-intent quotas. */
+  intentSends?: {
+    counts(sessionId: string, intent: OutreachIntent, now: number): { today: number; week: number };
+    record(sessionId: string, intent: OutreachIntent, at: number): void;
+  };
+  /**
+   * The text of our last outreach, so a brief can say "do not repeat this".
+   * Absent means the brief omits that line.
+   */
+  lastOutreach?: {
+    get(sessionId: string): { text: string; at: number } | undefined;
+    set(sessionId: string, text: string, at: number): void;
+  };
   /** Context bundle builder (history tail bound by the plugin). */
   bundle: (sessionId: string, emotion: EmotionState, now: number) => ContextBundle | undefined;
   /**
@@ -291,7 +352,9 @@ export class Heartbeat {
     //     adds no await to the pipeline.
     let gateResult: GateResult | undefined;
     if (this.#shouldApplyGate()) {
-      gateResult = await this.#applyGate(session, emotion, decision, now, guardrails, tickUsage);
+      gateResult = await this.#applyGate(session, emotion, decision, now, guardrails, tickUsage, {
+        policy: 'score',
+      });
     }
     const gate = gateResult?.kind === 'applied' ? gateResult : undefined;
 
@@ -443,6 +506,24 @@ export class Heartbeat {
       maxUnanswered: config.decision.reciprocity.maxUnanswered,
     };
 
+    // Phase 2: a digest candidate outranks the fallback greeting. It is chosen
+    // here, deterministically and without an LLM, so the same ranking runs under
+    // `utility-shadow` and needs no extra call.
+    const candidate = this.#selectCandidate(session.id, now);
+    const subject: UtilitySubject | undefined =
+      candidate === undefined
+        ? undefined
+        : {
+            kind: 'candidate',
+            candidate,
+            rule: config.decision.intents[candidate.intent],
+            prior: this.#priorFor(session.id, candidate.intent),
+          };
+    const intentSends =
+      candidate === undefined
+        ? undefined
+        : this.#deps.intentSends?.counts(session.id, candidate.intent, now);
+
     const verdict: UtilityDecision = evaluateUtility({
       now,
       clocks,
@@ -455,6 +536,8 @@ export class Heartbeat {
       sentThisHour: counters.sentThisHour,
       sentToday: counters.sentToday,
       openOutreach: this.#deps.outcomes?.hasPending?.(session.id) === true,
+      ...(subject === undefined ? {} : { subject }),
+      ...(intentSends === undefined ? {} : { intentSends }),
     });
 
     if (verdict.kind !== 'send') {
@@ -512,7 +595,12 @@ export class Heartbeat {
 
     let gate: GateApplied | undefined;
     let gateAttempt: GateResult | undefined;
-    let deliveryInfo: DeliveryOutcomeInfo = { gateMode: 'score', legacyOutcome: 'generate' };
+    let deliveryInfo: DeliveryOutcomeInfo = {
+      gateMode: 'score',
+      legacyOutcome: 'generate',
+      intent: verdict.intent,
+      ...(candidate === undefined ? {} : { candidateId: candidate.id }),
+    };
     if (this.#shouldApplyGate()) {
       const gateGuardrails: GuardrailInput = {
         now,
@@ -530,12 +618,26 @@ export class Heartbeat {
         now,
         gateGuardrails,
         tickUsage,
+        {
+          policy: 'utility',
+          intent: verdict.intent,
+          ...(candidate === undefined ? {} : { candidateId: candidate.id }),
+          utility: {
+            value: verdict.breakdown.value,
+            timeFitness: verdict.breakdown.timeFitness,
+            sendBudget: verdict.breakdown.sendBudget,
+            utility: verdict.breakdown.utility,
+            threshold: verdict.breakdown.threshold,
+          },
+        },
       );
       if (gateAttempt?.kind === 'applied') {
         gate = gateAttempt;
         deliveryInfo = {
           gateMode: gate.provider,
           legacyOutcome: gate.legacyOutcome,
+          intent: verdict.intent,
+          ...(candidate === undefined ? {} : { candidateId: candidate.id }),
           ...(gate.pInitiate === undefined ? {} : { pInitiate: gate.pInitiate }),
         };
       } else if (gateAttempt?.kind === 'failed') {
@@ -544,6 +646,8 @@ export class Heartbeat {
         deliveryInfo = {
           gateMode: gateAttempt.provider,
           legacyOutcome: gateAttempt.legacyOutcome,
+          intent: verdict.intent,
+          ...(candidate === undefined ? {} : { candidateId: candidate.id }),
           gateFailed: true,
         };
       }
@@ -551,11 +655,25 @@ export class Heartbeat {
 
     try {
       if (gate !== undefined && gate.outcome !== 'generate') {
-        // The gate refused a send the arithmetic wanted. Nothing goes out.
+        // The gate refused a send the arithmetic wanted. Nothing goes out. For a
+        // candidate, the refusal is remembered against it (`defer` parks it,
+        // `silent` counts toward the drop), so the same proposal cannot occupy
+        // the gate on every tick.
+        if (candidate !== undefined) {
+          this.#deps.candidates?.applyGateAnswer(
+            session.id,
+            candidate.id,
+            gate.outcome === 'hold' ? 'defer' : 'silent',
+            now,
+            config.decision.gate.minIntervalMinutes * 60_000,
+          );
+        }
         return;
       }
       if (config.delivery.mode === 'delegate') {
-        await this.#delegate(session, emotion, synthetic, now, deliveryInfo);
+        await this.#delegate(session, emotion, synthetic, now, deliveryInfo, {
+          ...(candidate === undefined ? {} : { candidate }),
+        });
         return;
       }
       const result = await this.#tryGenerate(session, emotion, synthetic, now, tickUsage);
@@ -565,12 +683,67 @@ export class Heartbeat {
         this.#emitSkipped(session.id, result.reason);
         return;
       }
-      await this.#deliver(result.candidate, deliveryInfo);
+      // The candidate rides through to `#deliver`, which is the only place that
+      // knows a delivery happened: without it a self-mode send leaves the
+      // candidate `proposed`, so it is selected (and re-sent) on every later
+      // eligible tick until it expires.
+      await this.#deliver(result.candidate, deliveryInfo, {
+        ...(candidate === undefined ? {} : { candidate }),
+      });
     } finally {
       // Same audit discipline as the `score` branch: a judgment audits once the
       // tick's usage is known, and a reused verdict only when tokens were spent.
       this.#appendGateAudit(gateAttempt, tickUsage);
     }
+  }
+
+  /**
+   * The best selectable candidate for the session, and its learned prior.
+   *
+   * Three kinds of candidate are excluded before ranking:
+   *
+   * - one whose `value` ceiling is under its own θ (it can never send);
+   * - one whose **intent is muted** by the consecutive-unanswered streak;
+   * - one whose **intent has no quota left** today or this week.
+   *
+   * The last two matter for the same reason as the first: selection returns a
+   * single candidate and `#tickUtility` ends the tick on a `none`, so a blocked
+   * candidate that won the ranking would hold the session — and the `resume`
+   * fallback — for as long as it lives. The quota check reads the same
+   * `intentSends` counts the policy will read, so the two cannot disagree.
+   */
+  #selectCandidate(sessionId: string, now: number): OutreachCandidate | undefined {
+    const store = this.#deps.candidates;
+    if (store === undefined) return undefined;
+    const escalation = this.#deps.reciprocity?.get(sessionId).unansweredStreak ?? 0;
+    const maxUnanswered = this.#deps.config.decision.reciprocity.maxUnanswered;
+
+    // Cold start must use each intent's configured prior, not 1: `care`'s 0.5 is
+    // the whole reason a care candidate is ranked below a follow-up, and the
+    // threshold filter below compares against the value this produces.
+    const priors: Record<string, number> = {};
+    const thresholds: Record<string, number> = {};
+    const blocked = new Set<string>();
+    for (const [intent, rule] of Object.entries(this.#deps.config.decision.intents)) {
+      const typed = intent as OutreachIntent;
+      priors[intent] = this.#priorFor(sessionId, typed);
+      thresholds[intent] = rule.threshold;
+      if (intentMuted(typed, this.#deps.config.decision.intents, escalation, maxUnanswered)) {
+        blocked.add(intent);
+        continue;
+      }
+      const counts = this.#deps.intentSends?.counts(sessionId, typed, now);
+      if (counts !== undefined && !intentQuotaAllows(rule, counts.today, counts.week)) {
+        blocked.add(intent);
+      }
+    }
+    return store.select(sessionId, priors, now, thresholds, blocked);
+  }
+
+  /** Learned prior for one intent, falling back to the configured cold start. */
+  #priorFor(sessionId: string, intent: OutreachIntent): number {
+    const fallback = this.#deps.config.decision.intents[intent].prior;
+    return this.#deps.intentPriors?.get(sessionId, intent, fallback) ?? fallback;
   }
 
   /**
@@ -598,6 +771,10 @@ export class Heartbeat {
     sessionId: string,
     resolution: { outcome: OutcomeResolution; latencyMs: number; resolvedAt: number },
   ): void {
+    // The delivery behind whichever candidate was sent is done with, whether the
+    // digest ever labels how it landed: the deterministic resolution is what ends
+    // a candidate's life, and the label only refines the average afterwards.
+    this.#deps.candidates?.markResolved(sessionId);
     const store = this.#deps.reciprocity;
     if (store === undefined) return;
     const config = this.#deps.config.decision.reciprocity;
@@ -622,6 +799,52 @@ export class Heartbeat {
     const current = store.get(sessionId);
     const next = applyUserPresence(current);
     if (next !== current) store.set(sessionId, next);
+  }
+
+  /**
+   * Fold the digest's reaction label into the session (design doc §6.3.4).
+   *
+   * Three effects, all driven by this one label:
+   * - the reciprocity average is re-targeted (a warm late reply counts more, a
+   *   dismissive one counts less), without counting the delivery twice;
+   * - `negative` starts the `negativeCooldownDays` mute;
+   * - the intent that produced the outreach gets its own prior update, so an
+   *   intent the user keeps batting away sinks without silencing the others.
+   *
+   * `intent` is the intent of the annotated delivery; `resume` has no candidate
+   * prior of its own beyond the session-level state, so nothing extra happens.
+   */
+  applyReactionLabel(
+    sessionId: string,
+    reaction: 'positive' | 'neutral' | 'dismissive' | 'negative',
+    intent: OutreachIntent,
+    latencyMs: number,
+    now: number,
+  ): void {
+    const store = this.#deps.reciprocity;
+    if (store === undefined) return;
+    const config = this.#deps.config.decision.reciprocity;
+    const engagementWindowMs = this.#deps.config.outcomes.engagementWindowHours * 3_600_000;
+    const target = outcomeTarget('engaged', latencyMs, engagementWindowMs);
+    const current = store.get(sessionId);
+    store.set(sessionId, applyReaction(current, reaction, target, now, {
+      ewmaAlpha: config.ewmaAlpha,
+      engagementWindowMs,
+      negativeCooldownMs: config.negativeCooldownDays * 24 * 3_600_000,
+    }));
+
+    // The intent prior learns from the same delayed target the average does,
+    // except that a `negative` label is a hard zero for that intent.
+    const priorTarget = reaction === 'negative' ? 0 : reaction === 'positive' ? 1 : target;
+    this.#deps.intentPriors?.update(
+      sessionId,
+      intent,
+      priorTarget,
+      this.#deps.config.decision.intents[intent].prior,
+      config.ewmaAlpha,
+    );
+    // The candidate that produced the annotated outreach is done with.
+    this.#deps.candidates?.markResolved(sessionId);
   }
 
   /**
@@ -652,6 +875,18 @@ export class Heartbeat {
     now: number,
     guardrails: GuardrailInput,
     tickUsage: JevAuditTickUsage,
+    /**
+     * Phase-2 context: which policy is asking, what intent/candidate is on the
+     * table, and (under `utility`) the arithmetic that chose it. The candidate id
+     * joins the memo fingerprint, so a verdict about one candidate never stands
+     * in for another; the rest is recorded on the audit line.
+     */
+    context: {
+      policy?: 'score' | 'utility';
+      intent?: OutreachIntent;
+      candidateId?: string;
+      utility?: JevAuditEntry['utility'];
+    } = {},
   ): Promise<GateResult | undefined> {
     const { config } = this.#deps;
     const jev = this.#deps.jev;
@@ -673,6 +908,7 @@ export class Heartbeat {
       heldStubCount: this.#deps.queue.size(session.id),
       sentThisHour: guardrails.sentThisHour,
       sentToday: guardrails.sentToday,
+      ...(context.candidateId === undefined ? {} : { candidateId: context.candidateId }),
     });
     if (!this.#gateMemo.shouldJudge(session.id, fingerprint, this.#deps.now())) {
       const verdict = this.#gateMemo.verdict(session.id);
@@ -694,6 +930,7 @@ export class Heartbeat {
                 decision,
                 legacyOutcome,
                 'memo_failed',
+                context,
               )
             : undefined,
         };
@@ -713,6 +950,8 @@ export class Heartbeat {
           verdict,
           decision,
           legacyOutcome,
+          'memo',
+          context,
         ),
       };
     }
@@ -785,6 +1024,7 @@ export class Heartbeat {
       latencyMs,
       usage,
     );
+    applyGateContext(auditEntry, context);
     return {
       kind: 'applied',
       outcome: mapped.outcome,
@@ -846,16 +1086,30 @@ export class Heartbeat {
     decision: DecisionResult,
     now: number,
     outcome: DeliveryOutcomeInfo,
+    extra: { candidate?: OutreachCandidate } = {},
   ): Promise<void> {
     if (this.#deps.isStopped()) return;
-    const directive = buildDelegateDirective({
-      sessionId: session.id,
-      emotion,
-      score: decision.score,
-      breakdown: decision.breakdown,
-      lastContactAt: session.lastActivityAt,
-      now,
-    });
+    const lastOutreach = this.#deps.lastOutreach?.get(session.id);
+    const directive =
+      extra.candidate === undefined
+        ? buildDelegateDirective({
+            sessionId: session.id,
+            emotion,
+            score: decision.score,
+            breakdown: decision.breakdown,
+            lastContactAt: session.lastActivityAt,
+            now,
+          })
+        : buildOutreachBrief({
+            sessionId: session.id,
+            intent: extra.candidate.intent,
+            candidate: extra.candidate,
+            transcript: session.messages,
+            ...(lastOutreach === undefined ? {} : { lastOutreachText: lastOutreach.text }),
+            emotion,
+            lastContactAt: session.lastActivityAt,
+            now,
+          });
 
     if (this.#deps.deliveryHandler) {
       // Awaited transport: only record the send slot once delivery succeeded, so
@@ -885,11 +1139,18 @@ export class Heartbeat {
         directive,
         score: decision.score,
         breakdown: decision.breakdown,
+        ...(outcome.intent === undefined ? {} : { intent: outcome.intent }),
+        ...(outcome.candidateId === undefined ? {} : { candidateId: outcome.candidateId }),
       });
     }
 
     this.#deps.sends.record(session.id, now);
-    this.#recordDelivered(session.id, now, outcome);
+    this.#recordDeliverySideEffects(session.id, now, outcome, {
+      ...(extra.candidate === undefined ? {} : { candidate: extra.candidate }),
+      // No outreach text here: in delegate mode the host composes the words, and
+      // the way back into this runtime is the `turn-end` with `origin: outreach`,
+      // which is where the plugin records it.
+    });
     this.#deps.persist?.();
     // An outreach just went out: whatever the gate decided before no longer applies.
     this.#gateMemo.forget(session.id);
@@ -917,7 +1178,11 @@ export class Heartbeat {
     return result;
   }
 
-  async #deliver(candidate: ThoughtCandidate, outcome: DeliveryOutcomeInfo): Promise<void> {
+  async #deliver(
+    candidate: ThoughtCandidate,
+    outcome: DeliveryOutcomeInfo,
+    extra: { candidate?: OutreachCandidate } = {},
+  ): Promise<void> {
     if (this.#deps.isStopped()) return;
     if (this.#deps.deliveryHandler) {
       // `self`/verbatim bridge delivery: await the outbound transport first so a
@@ -943,7 +1208,10 @@ export class Heartbeat {
     await this.#deps.send(candidate.sessionId, candidate.content, { origin: 'outreach' });
     const now = this.#deps.now();
     this.#deps.sends.record(candidate.sessionId, now);
-    this.#recordDelivered(candidate.sessionId, now, outcome);
+    this.#recordDeliverySideEffects(candidate.sessionId, now, outcome, {
+      ...(extra.candidate === undefined ? {} : { candidate: extra.candidate }),
+      outreachText: candidate.content,
+    });
     this.#deps.emit('proactive:thought', {
       sessionId: candidate.sessionId,
       content: candidate.content,
@@ -951,11 +1219,37 @@ export class Heartbeat {
       breakdown: candidate.breakdown,
       stimuli: candidate.stimuli,
       timestamp: now,
+      ...(outcome.intent === undefined ? {} : { intent: outcome.intent }),
+      ...(outcome.candidateId === undefined ? {} : { candidateId: outcome.candidateId }),
     });
     // Keep cooldown/cap state crash-safe: persist immediately after a send.
     this.#deps.persist?.();
     // An outreach just went out: whatever the gate decided before no longer applies.
     this.#gateMemo.forget(candidate.sessionId);
+  }
+
+  /**
+   * Everything one delivery implies besides the send slot itself: the outcome
+   * line, the intent quota, the candidate's lifecycle, and the text the next
+   * brief must not repeat.
+   *
+   * Kept in one place so `self` and `delegate` cannot drift apart — a delivery
+   * that skipped the intent record would silently reset that intent's quota.
+   */
+  #recordDeliverySideEffects(
+    sessionId: string,
+    deliveredAt: number,
+    outcome: DeliveryOutcomeInfo,
+    extra: { candidate?: OutreachCandidate; outreachText?: string },
+  ): void {
+    this.#recordDelivered(sessionId, deliveredAt, outcome);
+    this.#deps.intentSends?.record(sessionId, outcome.intent ?? 'resume', deliveredAt);
+    if (extra.candidate !== undefined) {
+      this.#deps.candidates?.markSent(sessionId, extra.candidate.id);
+    }
+    if (extra.outreachText !== undefined && extra.outreachText !== '') {
+      this.#deps.lastOutreach?.set(sessionId, extra.outreachText, deliveredAt);
+    }
   }
 
   /** Append a `delivered` outcome line (no-op when the stream is disabled). */
@@ -970,6 +1264,8 @@ export class Heartbeat {
     };
     if (outcome.pInitiate !== undefined) event.pInitiate = outcome.pInitiate;
     if (outcome.gateFailed === true) event.gateFailed = true;
+    if (outcome.intent !== undefined && outcome.intent !== 'resume') event.intent = outcome.intent;
+    if (outcome.candidateId !== undefined) event.candidateId = outcome.candidateId;
     this.#deps.outcomes.recordDelivered(event);
   }
 
@@ -1052,6 +1348,10 @@ interface DeliveryOutcomeInfo {
   legacyOutcome: DecisionOutcome;
   /** Set when this delivery was the fail-open legacy banding after a gate error. */
   gateFailed?: boolean;
+  /** The intent that produced the delivery; `resume` is left implicit. */
+  intent?: OutreachIntent;
+  /** The digest candidate behind the delivery, when there was one. */
+  candidateId?: string;
 }
 
 /** Map a provider's completion usage onto the Jev-style token pair. */
@@ -1311,6 +1611,12 @@ function buildMemoAuditEntry(
   decision: DecisionResult,
   legacyOutcome: DecisionOutcome,
   rule: 'memo' | 'memo_failed' = 'memo',
+  context: {
+    policy?: 'score' | 'utility';
+    intent?: OutreachIntent;
+    candidateId?: string;
+    utility?: JevAuditEntry['utility'];
+  } = {},
 ): JevAuditEntry {
   const mapped: GateMapping = {
     outcome: verdict.outcome,
@@ -1333,5 +1639,27 @@ function buildMemoAuditEntry(
   );
   delete entry.latencyMs;
   entry.memoHit = true;
+  applyGateContext(entry, context);
   return entry;
+}
+
+/**
+ * Attach the phase-2 context to an audit line.
+ *
+ * Every field is optional and written only when set, so a `score`-policy line is
+ * byte-identical to what phase 1 wrote.
+ */
+function applyGateContext(
+  entry: JevAuditEntry,
+  context: {
+    policy?: 'score' | 'utility';
+    intent?: OutreachIntent;
+    candidateId?: string;
+    utility?: JevAuditEntry['utility'];
+  },
+): void {
+  if (context.policy !== undefined) entry.policy = context.policy;
+  if (context.intent !== undefined) entry.intent = context.intent;
+  if (context.candidateId !== undefined) entry.candidateId = context.candidateId;
+  if (context.utility !== undefined) entry.utility = { ...context.utility };
 }

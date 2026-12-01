@@ -44,6 +44,12 @@ export interface GateFingerprintInput {
   sentThisHour: number;
   /** The gate reads the daily count too; a send aging out of the window is a change. */
   sentToday: number;
+  /**
+   * The candidate being judged (phase 2). Two different candidates at the same
+   * moment are two different questions, so a verdict about one must never be
+   * reused for the other. Absent for the `resume` fallback.
+   */
+  candidateId?: string;
 }
 
 /**
@@ -60,6 +66,7 @@ export function gateFingerprint(input: GateFingerprintInput): string {
     input.heldStubCount,
     input.sentThisHour,
     input.sentToday,
+    input.candidateId ?? '-',
   ].join(':');
 }
 

@@ -32,6 +32,66 @@ const RESOLVED_DEFAULTS = {
       negativeCooldownDays: 7,
     },
     utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 20 },
+    // `resume.threshold` mirrors `sendThreshold`; the rest are the design doc's
+    // table (a quiet bar for a follow-up, the lowest bar for a promise).
+    intents: {
+      followup: {
+        threshold: 0.5,
+        dailyCap: 3,
+        weeklyCap: 0,
+        expireHours: 48,
+        notBeforeMinutes: 120,
+        muteable: true,
+        prior: 0.8,
+      },
+      fulfillment: {
+        threshold: 0.4,
+        dailyCap: 0,
+        weeklyCap: 0,
+        expireHours: 48,
+        notBeforeMinutes: 0,
+        muteable: false,
+        prior: 0.9,
+      },
+      event: {
+        threshold: 0.5,
+        dailyCap: 2,
+        weeklyCap: 0,
+        expireHours: 24,
+        notBeforeMinutes: 0,
+        muteable: true,
+        prior: 0.6,
+      },
+      care: {
+        // θ must sit at or below the cold-start prior (0.5) with room for the
+        // window's fitness, or the intent can never fire and can never learn.
+        threshold: 0.38,
+        dailyCap: 1,
+        weeklyCap: 0,
+        expireHours: 24,
+        notBeforeMinutes: 0,
+        muteable: true,
+        prior: 0.5,
+      },
+      share: {
+        threshold: 0.35,
+        dailyCap: 0,
+        weeklyCap: 2,
+        expireHours: 72,
+        notBeforeMinutes: 0,
+        muteable: true,
+        prior: 0.4,
+      },
+      resume: {
+        threshold: 0.6,
+        dailyCap: 0,
+        weeklyCap: 0,
+        expireHours: 0,
+        notBeforeMinutes: 0,
+        muteable: true,
+        prior: 0.5,
+      },
+    },
   },
   emotion: {
     decayRatePerHour: 0.1,
@@ -48,6 +108,7 @@ const RESOLVED_DEFAULTS = {
   delivery: { mode: 'self' },
   outcomes: { engagementWindowHours: 24 },
   timezone: { user: '' },
+  digest: { enabled: true, debounceMinutes: 4, historyMessages: 12, maxSummaryChars: 200 },
 };
 
 /** Collect warnings instead of letting them reach the console. */
