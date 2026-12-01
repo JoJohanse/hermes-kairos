@@ -99,6 +99,12 @@ export interface SimExpectation {
   gateCalls?: number;
   /** Ceiling on gate calls per day. */
   gateCallsPerDayMax?: number;
+  /**
+   * HOLD events. For B/F/G the send pacing is deliberately identical, so without
+   * this the three would pin the same thing three times: the held count is what
+   * distinguishes "ignored", "answered" and "answered late".
+   */
+  heldEvents?: number;
 }
 
 /** A named, scripted week. */
@@ -346,7 +352,8 @@ export const SIM_SCENARIOS: readonly SimScenario[] = [
     description: 'delegate, activity marker after each outreach; Mon 09:00; never replies',
     startAt: monday(9),
     options: DELEGATE_WITH_MARKER,
-    expected: { sends: 14, firstSend: 'Mon 18:00' },
+    // `heldEvents` distinguishes B from F and G, whose send pacing is identical.
+    expected: { sends: 14, firstSend: 'Mon 18:00', heldEvents: 28 },
   },
   {
     id: 'C',
@@ -374,14 +381,16 @@ export const SIM_SCENARIOS: readonly SimScenario[] = [
     description: 'delegate, activity marker; the user replies 10 min after every outreach',
     startAt: monday(9),
     options: { ...DELEGATE_WITH_MARKER, replyAfterOutreachMs: 10 * MINUTE },
-    expected: { sends: 14, firstSend: 'Mon 18:00' },
+    // Same sends as B, fewer HOLD ticks: an answered outreach resets socialNeed.
+    expected: { sends: 14, firstSend: 'Mon 18:00', heldEvents: 21 },
   },
   {
     id: 'G',
     description: 'delegate, activity marker; the user ignores everything until day 3',
     startAt: monday(9),
     options: { ...DELEGATE_WITH_MARKER, replyOffsetsMs: [3 * DAY] },
-    expected: { sends: 14, firstSend: 'Mon 18:00' },
+    // Between B and F: the day-3 reply resets once, not every time.
+    expected: { sends: 14, firstSend: 'Mon 18:00', heldEvents: 27 },
   },
   {
     id: 'G1',
@@ -469,6 +478,9 @@ export function checkScenario(scenario: SimScenario, result: SimResult): string[
     problems.push(
       `gate calls: ${(perDay).toFixed(1)} a day, over the ceiling of ${expected.gateCallsPerDayMax}`,
     );
+  }
+  if (expected.heldEvents !== undefined && result.heldEvents !== expected.heldEvents) {
+    problems.push(`held events: expected ${expected.heldEvents}, got ${result.heldEvents}`);
   }
   return problems;
 }

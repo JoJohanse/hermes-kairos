@@ -489,20 +489,26 @@ tick(session, now)
   无用户消息 ⇒ return                                  // 不变
   emotion = emotion.get(session.id, now)               // 语气层，照常演化
   veto = evaluateGuardrails(...)  ；否决 ⇒ emit skipped, return
-       // utility 下 recent_activity 从 userSideActivityAt 量起
+       // utility 下 recent_activity 从 userSideActivityAt 量起；
+       // 这一步在情绪评估之前，两种策略都是（否决 ⇒ 零 LLM）
   （若 emotion.useLlmAssessment）一次评估调用
   policy === 'score'  ⇒ decide() → gate → hold/promote/deliver，一字不改
   （utility / utility-shadow）⇒ #tickUtility:
     clocks = readClocks(session, lastSendAt)
     decision = evaluateUtility(...)                    // 纯函数；内部再跑一次 guardrail
-    decision.kind === 'none' ⇒ emit skipped, return    // 零 LLM
+    decision.kind === 'none' 且 reason 以 'veto:' 开头 ⇒ emit skipped, return
+    decision.kind === 'none'（其余，如 outreach_pending / muted / jitter）⇒ return
     decision.kind === 'wait' ⇒ return                  // 零 LLM，不排队
     policy === 'utility-shadow' ⇒ 写 shadow 行, return  // 不发送、不记发送槽、不花 LLM
     gate（受记忆约束，≤1 次）⇒ 非 generate ⇒ return
     deliver(resume)                                    // self 生成或 delegate 指令
 ```
 
+`none` 里只有**硬否决**会发 `proactive:skipped`（实现是 `heartbeat.ts#tickUtility`）：`wait`、`outreach_pending`、`jitter` 是每个心跳都可能出现的常态答案，各发一条事件就是噪音，而 `score` 策略从不产生这种量级的事件。这是相对本文早期表述的一处实现收紧。
+
 `utility` 策略不使用 HOLD band 与 `DelayedQueue`：`wait` 是一个决策，下一 tick 重新评估即可，不需要内容占位符。
+
+**`emotion.useLlmAssessment` 在 `utility` 下的代价**：这个开关仍然有效，但它的产出只进入生成内容的语气，不参与「何时说」的判断。打开它意味着每个未被否决的 tick 花一次 LLM 调用，而这次调用不影响发送时机——`utility` 下应当保持关闭（默认就是关闭）。
 
 #### 6.4.2 自适应沉默阈值（D1）
 
@@ -656,7 +662,9 @@ D2 接受的代价与对应的最小化措施：
 | `rhythm.enabled` | `true` | 3 | 是否启用节律模型 |
 | `rhythm.halfLifeDays` | `30` | 3 | 遗忘半衰期 |
 
-Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 分钟。
+Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 分钟。两条 lane 都按契约的完整标记行 `[kairos-proactive:<id>]` 匹配，而不是裸 id。
+
+**两张不同用途的标记表（Python lane）。** `_INJECTIONS` 带时间戳、按 120 秒窗口原地裁剪，服务的是回声丢弃；`_MARKERS_BY_SESSION` 只按数量（每会话 16 条）保留，不按时间裁剪，服务的是 `turn-end` 的 `origin` 分类。两者分开是必要的：宿主把我们的注入回合排在忙碌的 agent 之后时，`post_llm_call` 可能在注入后很久才到，那时 `_INJECTIONS` 已被裁剪，而分类仍然需要那个标记。
 
 ---
 
@@ -852,8 +860,8 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 
 | 阶段 | 内容 | 完成标志 |
 |---|---|---|
-| **0 止血**（已完成，2026-12-01） | 门禁验证（见 §8.1）；标记与回声防护（两条 lane）；gate 记忆；审计保留行数；`timezone.user`；`npm run sim`；更正 README 的「机制 2」 | 实测：两条 lane 的回声测试通过，验证环境里修复后无 `resolved` 行；G1 从每天 947 次降到 16.6 次；`npm run sim` 的 A–G 与实现前逐分钟一致 |
-| **1 闭环时机**（已完成，2026-12-01） | `turn-end` 与消息溯源（契约 v3、`Message.metadata`）；三时钟（`clocks.ts`）；`utility` 与 `utility-shadow` 策略（此时只有 `resume`，`value`/`rhythm`/`heat` 为 1）；互惠状态（`reciprocity.ts`）；`policy-shadow.jsonl`；快照 v2 与 v1 迁移；抖动与前瞻；`outreach_pending` | **验收标准已达成**（`npm run sim`）：从不回复的画像 U1 在 4 周内只发 2 条，且第二条晚于第一条（间隔随退避递增）；秒回画像 U2 收敛到约 6h 间隔（每天约 3 条，2 周 37 条）。休眠会话保留推迟到阶段 2（§6.5.1） |
+| **0 止血**（已完成，2026-12-01） | 门禁验证（见 §8.1）；标记与回声防护（两条 lane）；gate 记忆；审计保留行数；`timezone.user`；`npm run sim`；更正 README 的「机制 2」 | 实测：两条 lane 的回声测试通过，验证环境里修复后无 `resolved` 行；G1 从每天 947 次降到 16.6 次；`npm run sim` 的 A–G 与实现前逐分钟一致。**独立审查后修掉**：记住的 gate 失败被误归因为 `score` 且其 token 未进审计（现归因为失败的 gate 并写 `memo_failed` 行）；指纹漏 `sendsToday`；Python lane 用裸标记 id 匹配（现与 sidecar 一致，按完整标记行）；sim 的 F/G 增加 `heldEvents` 基线 |
+| **1 闭环时机**（已完成，2026-12-01） | `turn-end` 与消息溯源（契约 v3、`Message.metadata`）；三时钟（`clocks.ts`）；`utility` 与 `utility-shadow` 策略（此时只有 `resume`，`value`/`rhythm`/`heat` 为 1）；互惠状态（`reciprocity.ts`）；`policy-shadow.jsonl`；快照 v2 与 v1 迁移；抖动与前瞻；`outreach_pending` | **验收标准已达成**（`npm run sim`）：从不回复的画像 U1 在 4 周内只发 2 条，且第二条晚于第一条（间隔随退避递增）；秒回画像 U2 收敛到约 6h 间隔（每天约 3 条，2 周 37 条）。休眠会话保留推迟到阶段 2（§6.5.1）。**独立审查后修掉**：宿主回复被当作「我方之前的外发」喂进提示词（`context.ts` 现排除 `origin: 'reply'`）；`self` 模式外发未打溯源标记（现传 `origin: 'outreach'`）；`claim_turn` 的跨会话共用键（现按会话）；`turn-end` 分类读的是会被时间窗口裁剪的标记表（现独立一张只按数量裁剪的表）；`#gateState.idleMinutes` 读的是任意活动（现读用户缺席）；sidecar 未强制契约的 4000 字符上限（现裁剪） |
 | **2 意图层** | 摘要；候选与开环；指令简报；反应标注；休眠会话保留；审计与结果流扩展；按意图的校准报告 | 80% 以上的外联带意图与依据；`negative` 可被检测并触发静音 |
 | **3 信号扩展** | 节律模型；忙碌守卫与断点加成；外部事件 | 发送时刻落在用户的节律高段；事件触发的跟进可端到端演示 |
 | **4 校准与切换** | 影子模式对比；意图先验；把默认策略切到 `utility` | 影子数据证明 `utility` 在回应率与打扰度上不劣于 `score` |
@@ -909,6 +917,7 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 4. **用户显式控制。** 是否提供一个 hermes 命令（例如暂停主动消息、手工标注 `negative`）。`negative` 的手工标注类别在现有设计中是保留的，本设计只补上了自动来源。
 5. **外部事件的入口。** 阶段 3 的 `external-event` 如何到达插件（复用插件的回调监听端口，还是新增 hook）尚未设计。
 6. **`ts` 字段生效。** 原列为阶段 0。事件到达与发生的偏差只有秒级，而生效需要扩展内核的 `appendMessage` 签名，收益不匹配，降为可选。
+7. **回声窗口与"慢回合"。** 两条 lane 的窗口（120s / 10 分钟）覆盖的是正常调度。若宿主休眠或一个回合跑了十分钟以上，注入的回声会落在两个窗口之外，被当作真实用户消息（情绪重置、`engaged`）。标记本身不可猜且每会话有上限，因此把窗口放长到"直到下一条真实用户消息"几乎没有代价——留待与"人工标注"一起做，因为它同时改变假阳性面（用户在自己转录里引用标记行会被丢弃）。
 
 ---
 

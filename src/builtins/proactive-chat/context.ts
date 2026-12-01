@@ -68,8 +68,15 @@ export function buildContextBundle(
   const tailLimit = options.historyTailMessages ?? DEFAULT_HISTORY_TAIL_MESSAGES;
   const proactiveLimit = options.recentProactiveLimit ?? DEFAULT_RECENT_PROACTIVE_LIMIT;
 
-  // In v1 the only producer of `agent` messages is this plugin's `ctx.send`.
-  const recentProactive = session.messages.filter((message) => message.role === 'agent');
+  // `recentProactive` feeds a "do not repeat your last outreach" instruction, so
+  // it must contain only messages *we* sent. Until contract v3 the only producer
+  // of `agent` messages was this plugin's `ctx.send`; now the bridge appends every
+  // finished host turn through the speak path, and those are replies, not outreach.
+  // Exclude `origin: 'reply'` rather than include `origin: 'outreach'`: a `self`
+  // delivery carries no metadata at all, and it is definitely ours.
+  const recentProactive = session.messages.filter(
+    (message) => message.role === 'agent' && message.metadata?.origin !== 'reply',
+  );
   const tailMessages = session.messages.slice(-Math.max(0, tailLimit));
 
   return {

@@ -114,6 +114,42 @@ describe('evaluateUtility: silence', () => {
     }
   });
 
+  it('sends through a *usable* moment whose better alternative is ahead — the lookahead rule', () => {
+    // 0.8 now and 1.0 in two hours: both are above the threshold, so only the
+    // lookahead can be what withholds the send. This is the `better_moment_ahead`
+    // branch specifically.
+    const windows = decision({
+      sendThreshold: 0.5,
+      timeWindows: [
+        { startMinute: 9 * 60, endMinute: 18 * 60, fitness: 0.8 },
+        { startMinute: 18 * 60, endMinute: 22 * 60, fitness: 1 },
+      ],
+      quietHours: { start: '00:00', end: '00:00' },
+    });
+    const verdict = evaluateUtility(input({ now: at(15, 30), decision: windows }));
+    expect(verdict.kind).toBe('wait');
+    if (verdict.kind === 'wait') {
+      expect(verdict.reason).toBe('better_moment_ahead');
+      expect(verdict.breakdown.lookaheadAt).toBe(at(18, 0));
+      // The current moment was good enough on its own: only the future beat it.
+      expect(verdict.breakdown.utility).toBeGreaterThanOrEqual(verdict.breakdown.threshold);
+    }
+  });
+
+  it('sends once the better moment has arrived', () => {
+    const windows = decision({
+      sendThreshold: 0.5,
+      timeWindows: [
+        { startMinute: 9 * 60, endMinute: 18 * 60, fitness: 0.8 },
+        { startMinute: 18 * 60, endMinute: 22 * 60, fitness: 1 },
+      ],
+      quietHours: { start: '00:00', end: '00:00' },
+    });
+    const verdict = evaluateUtility(input({ now: at(18, 0), decision: windows }));
+    expect(verdict.kind).toBe('send');
+    if (verdict.kind === 'send') expect(verdict.reason).toBe('best_moment');
+  });
+
   it('sends even at a weak moment when nothing better is within reach', () => {
     // 22:45 has fitness 0.5; with a 0.4 threshold that is enough, and the next
     // window (07:00) is far outside the 3h horizon.
@@ -244,6 +280,16 @@ describe('jitterMs', () => {
     expect(new Set([first, otherSeed, otherDay]).size).toBeGreaterThan(1);
   });
 
+  it('is seeded by the day as well as the session, so it re-rolls daily', () => {
+    // Without the day in the seed, every day would wait the same few minutes and
+    // the "no fixed minute" purpose of the jitter would be lost. Find a seed
+    // where the two days genuinely differ, then assert it is not a coincidence of
+    // the hour changing within the window.
+    const days = Array.from({ length: 30 }, (_, index) => at(18, 0) + index * 24 * HOUR);
+    const values = new Set(days.map((day) => jitterMs('session-1', day, 20)));
+    expect(values.size).toBeGreaterThan(1);
+  });
+
   it('stays inside [0, jitterMinutes]', () => {
     for (let index = 0; index < 200; index += 1) {
       const delay = jitterMs(`s${index}`, at(18, 0), 20);
@@ -270,6 +316,39 @@ describe('jitterMs', () => {
     if (beforeDelay.kind === 'none') expect(beforeDelay.reason).toBe('jitter');
     const afterDelay = evaluateUtility(input({ ...base, now: crossedAt + delay }));
     expect(afterDelay.kind).not.toBe('none');
+  });
+});
+
+describe('evaluateUtility: the silence configuration is honored', () => {
+  it('a larger baseSilenceHours delays the send', () => {
+    // Same 20h absence, same cold-start reciprocity: only the configured base
+    // differs. This pins the plumbing from config into the threshold.
+    const absent20h = clocksAbsentSince(at(18, 30) - 20 * HOUR);
+    expect(evaluateUtility(input({ clocks: absent20h })).kind).toBe('none');
+    const shorter: SilenceThresholdConfig = { ...SILENCE, baseSilenceHours: 8 };
+    expect(evaluateUtility(input({ clocks: absent20h, silence: shorter })).kind).toBe('send');
+  });
+
+  it('the min and max clamps bound the threshold', () => {
+    const absent200h = clocksAbsentSince(at(18, 30) - 200 * HOUR);
+    const tight: SilenceThresholdConfig = { ...SILENCE, maxSilenceHours: 12 };
+    // A 200h absence passes any threshold, so the max clamp cannot be read here;
+    // the point is that a starved threshold still lets a long absence send.
+    expect(evaluateUtility(input({ clocks: absent200h, silence: tight })).kind).toBe('send');
+    const impossible: SilenceThresholdConfig = { ...SILENCE, minSilenceHours: 500 };
+    expect(evaluateUtility(input({ clocks: absent200h, silence: impossible })).kind).toBe('none');
+  });
+
+  it('maxUnanswered is read from the configuration', () => {
+    // A streak of one doubles the threshold to 48h, so the absence has to clear
+    // that before the streak limit is the only thing left to decide the outcome.
+    const state = { ...INITIAL_RECIPROCITY, unansweredStreak: 1 };
+    const absent60h = clocksAbsentSince(at(18, 30) - 60 * HOUR);
+    expect(evaluateUtility(input({ reciprocity: state, clocks: absent60h })).kind).not.toBe('none');
+    const strict: SilenceThresholdConfig = { ...SILENCE, maxUnanswered: 1 };
+    const verdict = evaluateUtility(input({ reciprocity: state, clocks: absent60h, silence: strict }));
+    expect(verdict.kind).toBe('none');
+    if (verdict.kind === 'none') expect(verdict.reason).toBe('resume_exhausted');
   });
 });
 

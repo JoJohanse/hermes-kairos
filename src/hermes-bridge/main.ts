@@ -438,9 +438,22 @@ async function handleEvents(deps: ResolvedBridgeDeps, body: string): Promise<Bri
   return { status: 202, body: { ok: true } };
 }
 
-/** The `origin` values `turn-end` may carry; anything else reads as `unknown`. */
+/**
+ * The `origin` values `turn-end` may carry; anything else reads as `unknown`.
+ */
 function parseOrigin(value: unknown): MessageOrigin {
   return value === 'reply' || value === 'outreach' || value === 'unknown' ? value : 'unknown';
+}
+
+/**
+ * The contract's `maxTextChars`: the same cap the Python lane applies. The body
+ * limit (1 MiB) is far looser, and the transcript is in memory, so a host that
+ * sends an enormous turn gets it clipped here rather than trusted.
+ */
+export const MAX_TURN_TEXT_CHARS = 4000;
+
+function clipTurnText(value: string): string {
+  return value.length <= MAX_TURN_TEXT_CHARS ? value : value.slice(0, MAX_TURN_TEXT_CHARS);
 }
 
 /**
@@ -451,7 +464,9 @@ function parseOrigin(value: unknown): MessageOrigin {
  * own directive being answered — the text is the host's composition of it — and
  * a `reply` is the host answering a user. Blank text (`origin: unknown`, an old
  * host's `on_session_end` marker) is still appended: it refreshes the session's
- * activity clock, which is all it ever meant.
+ * activity clock, which is all it ever meant. `userMessage` is not part of the
+ * appended turn (the user's own message arrives as `user-message`); it rides
+ * along only so the contract's shape is complete and a future consumer can use it.
  */
 async function handleTurnEnd(
   deps: ResolvedBridgeDeps,
@@ -472,7 +487,7 @@ async function handleTurnEnd(
   }
 
   deps.runtime.sessions.getOrCreate(sessionId);
-  await deps.runtime.send(sessionId, assistantResponse ?? '', {
+  await deps.runtime.send(sessionId, clipTurnText(assistantResponse ?? ''), {
     origin,
     ...(turnId === undefined || turnId === '' ? {} : { turnId }),
   });

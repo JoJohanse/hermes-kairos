@@ -543,10 +543,23 @@ def clear_session_store() -> None:
 ECHO_WINDOW_SEC = 120.0
 MAX_TRACKED_INJECTIONS = 200
 MAX_INJECTIONS_PER_SESSION = 16
+# The contract's `speakPayloads.inject.marker.directiveFirstLinePrefix`; the
+# sidecar stamps this on every directive and both lanes match the whole line.
+MARKER_LINE_PREFIX = "[kairos-proactive:"
+
+
+def _marker_line(marker: str) -> str:
+    """The marker as it appears on a stamped directive's first line."""
+    return f"{MARKER_LINE_PREFIX}{marker}]"
 
 # session_id -> [(marker, injected_at), ...], newest last.
 _INJECTIONS: "OrderedDict[str, List[Tuple[str, float]]]" = OrderedDict()
 _INJECTIONS_LOCK = threading.Lock()
+# The same markers, bounded by count only and never pruned by the echo window.
+# `turn-end` classification needs them long after the 120 s echo window: a host
+# that queued our injected turn behind a busy agent reports the turn minutes
+# later, and `_INJECTIONS` has been trimmed by then.
+_MARKERS_BY_SESSION: "OrderedDict[str, List[str]]" = OrderedDict()
 
 
 def remember_injection(session_id: str, marker: str, now: Optional[float] = None) -> None:
@@ -564,35 +577,58 @@ def remember_injection(session_id: str, marker: str, now: Optional[float] = None
         while len(_INJECTIONS) > MAX_TRACKED_INJECTIONS:
             _INJECTIONS.popitem(last=False)
 
+        markers = _MARKERS_BY_SESSION.get(sid) or []
+        markers.append(mark)
+        del markers[:-MAX_INJECTIONS_PER_SESSION]
+        _MARKERS_BY_SESSION[sid] = markers
+        _MARKERS_BY_SESSION.move_to_end(sid)
+        while len(_MARKERS_BY_SESSION) > MAX_TRACKED_INJECTIONS:
+            _MARKERS_BY_SESSION.popitem(last=False)
+
 
 def forget_injection(session_id: str, marker: str) -> None:
     """Drop a remembered injection whose ``inject_message`` did not succeed."""
     sid, mark = str(session_id or "").strip(), str(marker or "").strip()
     with _INJECTIONS_LOCK:
         live = _INJECTIONS.get(sid)
-        if live is None:
-            return
-        remaining = [entry for entry in live if entry[0] != mark]
-        if remaining:
-            _INJECTIONS[sid] = remaining
-        else:
-            _INJECTIONS.pop(sid, None)
+        if live is not None:
+            remaining = [entry for entry in live if entry[0] != mark]
+            if remaining:
+                _INJECTIONS[sid] = remaining
+            else:
+                _INJECTIONS.pop(sid, None)
+        markers = _MARKERS_BY_SESSION.get(sid)
+        if markers is not None:
+            remaining_markers = [entry for entry in markers if entry != mark]
+            if remaining_markers:
+                _MARKERS_BY_SESSION[sid] = remaining_markers
+            else:
+                _MARKERS_BY_SESSION.pop(sid, None)
 
 
 def is_echo(session_id: str, text: str, now: Optional[float] = None) -> bool:
-    """Whether ``text`` quotes a marker injected into ``session_id`` within the window."""
+    """Whether ``text`` quotes a marker line injected into ``session_id``.
+
+    Matches the contract's marker *line* (``[kairos-proactive:<id>]``), the same
+    thing ``src/hermes-bridge/echo-guard.ts`` matches, so the two lanes agree on
+    what counts as our own directive. A bare id would also match a user who
+    happened to type the hex string.
+    """
     sid = str(session_id or "").strip()
     if not sid or not text:
         return False
     at = time.time() if now is None else now
     with _INJECTIONS_LOCK:
-        return any(mark in text for mark, _injected_at in _live_injections(sid, at))
+        return any(
+            _marker_line(mark) in text for mark, _injected_at in _live_injections(sid, at)
+        )
 
 
 def clear_injections() -> None:
     """Forget every remembered injection (tests / plugin unload)."""
     with _INJECTIONS_LOCK:
         _INJECTIONS.clear()
+        _MARKERS_BY_SESSION.clear()
 
 
 def _live_injections(session_id: str, at: float) -> List[Tuple[str, float]]:
@@ -628,17 +664,25 @@ _FORWARDED_TURNS_LOCK = threading.Lock()
 
 
 def turn_text_is_ours(session_id: str, text: str) -> bool:
-    """Whether ``text`` quotes a marker this plugin injected into ``session_id``.
+    """Whether ``text`` quotes a marker line injected into ``session_id``.
 
-    Unlike :func:`is_echo` the window is the whole injection history still
-    remembered: a ``turn-end`` arrives after the turn finished, which can be much
-    later than the echo window if the host queued the turn behind a busy agent.
+    Unlike :func:`is_echo` this does not apply the 120 s echo window: it answers
+    "was this turn started by one of our directives", which has to hold for a
+    ``turn-end`` that arrives long after the injection (a host can queue the turn
+    behind a busy agent). The registry it reads is bounded, which is what keeps
+    this honest.
+
+    Matches the full ``[kairos-proactive:<id>]`` line, like :func:`is_echo` and
+    the sidecar, so a user typing the bare hex id is not mistaken for our turn.
     """
     sid = str(session_id or "").strip()
     if not sid or not text:
         return False
     with _INJECTIONS_LOCK:
-        return any(mark in text for mark, _injected_at in _INJECTIONS.get(sid, ()))
+        return any(
+            _marker_line(mark) in text
+            for mark in _MARKERS_BY_SESSION.get(sid, ())
+        )
 
 
 def remember_our_turn(session_id: str, turn_id: str, now: Optional[float] = None) -> None:
@@ -682,21 +726,24 @@ def clear_our_turns() -> None:
         _FORWARDED_TURNS.clear()
 
 
-def claim_turn(turn_id: str, now: Optional[float] = None) -> bool:
-    """Claim ``turn_id`` for forwarding; ``False`` when it was already claimed.
+def claim_turn(session_id: str, turn_id: str, now: Optional[float] = None) -> bool:
+    """Claim ``(session_id, turn_id)`` for forwarding; ``False`` when already claimed.
 
     A host may fire ``post_llm_call`` more than once for a turn (retries, forks).
     The sidecar sees one `turn-end` per turn regardless, so the claim lives here,
-    next to the other turn bookkeeping.
+    next to the other turn bookkeeping. The key is per session: hermes's turn id
+    format is not part of this repo's contract, and a per-session counter would
+    otherwise let the first session's `turn_id=1` swallow every other session's.
     """
-    tid = str(turn_id or "").strip()
+    sid, tid = str(session_id or "").strip(), str(turn_id or "").strip()
     if not tid:
         return True
+    key = f"{sid}\x00{tid}"
     at = time.time() if now is None else now
     with _FORWARDED_TURNS_LOCK:
-        if tid in _FORWARDED_TURNS:
+        if key in _FORWARDED_TURNS:
             return False
-        _FORWARDED_TURNS[tid] = at
+        _FORWARDED_TURNS[key] = at
         while len(_FORWARDED_TURNS) > MAX_TRACKED_TURNS:
             _FORWARDED_TURNS.popitem(last=False)
     return True
@@ -1550,7 +1597,7 @@ class HookForwarder:
                  now: Optional[Callable[[], float]] = None,
                  is_echo: Callable[[str, str, Optional[float]], bool] = is_echo,
                  remember_turn: Callable[[str, str, Optional[float]], None] = remember_our_turn,
-                 claim_turn: Callable[[str, Optional[float]], bool] = claim_turn) -> None:
+                 claim_turn: Callable[[str, str, Optional[float]], bool] = claim_turn) -> None:
         self._forward = forward
         self.log = _resolve_log(log)
         self._now = now
@@ -1573,7 +1620,11 @@ class HookForwarder:
             if event is None:
                 return None
             turn_id = event.get("turnId")
-            if turn_id and not self._claim_turn(turn_id, self._now() if self._now is not None else None):
+            if turn_id and not self._claim_turn(
+                str(event.get("sessionId") or ""),
+                turn_id,
+                self._now() if self._now is not None else None,
+            ):
                 return None
             self._forward(event)
             return event

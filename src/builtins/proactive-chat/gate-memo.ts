@@ -42,6 +42,8 @@ export interface GateFingerprintInput {
   silenceFactor: number;
   heldStubCount: number;
   sentThisHour: number;
+  /** The gate reads the daily count too; a send aging out of the window is a change. */
+  sentToday: number;
 }
 
 /**
@@ -57,6 +59,7 @@ export function gateFingerprint(input: GateFingerprintInput): string {
     input.silenceFactor,
     input.heldStubCount,
     input.sentThisHour,
+    input.sentToday,
   ].join(':');
 }
 
@@ -74,6 +77,13 @@ interface MemoEntry {
   fingerprint: string | undefined;
   attemptedAt: number;
   verdict: GateVerdict | undefined;
+  /**
+   * Which gate failed, when the attempt failed. A reused failure must still be
+   * attributed to that gate in the outcome stream (`gateFailed`), not silently to
+   * `score` — otherwise a gate outage moves deliveries into the score bucket of
+   * the calibration table for the length of the interval.
+   */
+  failedProvider?: GateProvider;
 }
 
 /** Options for {@link GateMemo}. */
@@ -106,14 +116,27 @@ export class GateMemo {
     return this.#entries.get(sessionId)?.verdict;
   }
 
+  /** Which gate the remembered failed attempt was made against, if any. */
+  failedGate(sessionId: string): GateProvider | undefined {
+    return this.#entries.get(sessionId)?.failedProvider;
+  }
+
   /** Remember a completed judgment. */
   recordJudged(sessionId: string, fingerprint: string, verdict: GateVerdict, now: number): void {
     this.#store(sessionId, { fingerprint, attemptedAt: now, verdict });
   }
 
-  /** Remember a failed attempt: no verdict to reuse, and no retry before the interval. */
-  recordFailed(sessionId: string, now: number): void {
-    this.#store(sessionId, { fingerprint: undefined, attemptedAt: now, verdict: undefined });
+  /**
+   * Remember a failed attempt: no verdict to reuse, and no retry before the
+   * interval. The failing gate is kept so a reused failure is attributed to it.
+   */
+  recordFailed(sessionId: string, now: number, failedProvider?: GateProvider): void {
+    this.#store(sessionId, {
+      fingerprint: undefined,
+      attemptedAt: now,
+      verdict: undefined,
+      ...(failedProvider === undefined ? {} : { failedProvider }),
+    });
   }
 
   /**

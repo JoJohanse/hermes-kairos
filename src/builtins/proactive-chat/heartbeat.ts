@@ -14,7 +14,7 @@
  * sessions) and the reentrancy guard. `tick` deliberately does not guard itself.
  */
 
-import type { Message, Session } from '../../core/types.js';
+import type { Message, MessageMetadata, Session } from '../../core/types.js';
 import type {
   JevAnswer,
   JevProvider,
@@ -23,7 +23,7 @@ import type {
   JudgmentUsage,
 } from '../../jev/types.js';
 import type { CompletionUsage, LLMProvider } from '../../llm/types.js';
-import { readClocks, userSideActivityAt, type ConversationClocks } from './clocks.js';
+import { readClocks, userAbsenceMs, userSideActivityAt, type ConversationClocks } from './clocks.js';
 import type { ContextBundle } from './context.js';
 import {
   decide,
@@ -43,6 +43,7 @@ import { evaluateUtility, countSends, type UtilityBreakdown, type UtilityDecisio
 import {
   applyOutcome,
   applyUserPresence,
+  INITIAL_RECIPROCITY,
   type ReciprocityState,
   type SilenceThresholdConfig,
 } from './reciprocity.js';
@@ -154,8 +155,12 @@ export interface HeartbeatDeps {
   shadow?: PolicyShadowSink;
   /** Context bundle builder (history tail bound by the plugin). */
   bundle: (sessionId: string, emotion: EmotionState, now: number) => ContextBundle | undefined;
-  /** Sanctioned outbound path (`ctx.send`). */
-  send: (sessionId: string, content: string) => Promise<Message>;
+  /**
+   * Sanctioned outbound path (`ctx.send`). The provenance is passed explicitly:
+   * a plugin send IS an outreach, and without the tag `readClocks` would read it
+   * back as the host having replied (wrong post-reply grace, wrong `idleMinutes`).
+   */
+  send: (sessionId: string, content: string, metadata?: MessageMetadata) => Promise<Message>;
   /** Emit one of the pipeline's events. */
   emit: <K extends keyof HeartbeatEvents & string>(topic: K, payload: HeartbeatEvents[K]) => void;
   /** Awaited delivery transport; absent means the event-bus fallback. */
@@ -392,14 +397,11 @@ export class Heartbeat {
     } finally {
       // Append the audit line last so it can carry the generation usage produced
       // by the delivery branch above (F-COST). Only a completed judgment audits;
-      // a failed/absent gate leaves `auditEntry` undefined. A reused verdict is
-      // not a judgment: it is audited only when the tick went on to spend tokens
-      // under it, so the cost table still sees every call.
-      const entry = gate?.auditEntry;
-      if (entry !== undefined && (gate?.reused !== true || hasTickUsage(tickUsage))) {
-        if (hasTickUsage(tickUsage)) entry.tickUsage = tickUsage;
-        this.#deps.audit?.append(entry);
-      }
+      // a failed/absent gate leaves `auditEntry` undefined — except a *reused*
+      // failure, which carries a memo line so its tokens reach the cost table.
+      // A reused verdict is not a judgment either: it is audited only when the
+      // tick went on to spend tokens under it.
+      this.#appendGateAudit(gateResult, tickUsage);
     }
   }
 
@@ -509,6 +511,7 @@ export class Heartbeat {
     };
 
     let gate: GateApplied | undefined;
+    let gateAttempt: GateResult | undefined;
     let deliveryInfo: DeliveryOutcomeInfo = { gateMode: 'score', legacyOutcome: 'generate' };
     if (this.#shouldApplyGate()) {
       const gateGuardrails: GuardrailInput = {
@@ -520,7 +523,7 @@ export class Heartbeat {
         config: config.decision,
         timeZone: config.timezone.user,
       };
-      const gateResult = await this.#applyGate(
+      gateAttempt = await this.#applyGate(
         session,
         emotion,
         synthetic,
@@ -528,19 +531,19 @@ export class Heartbeat {
         gateGuardrails,
         tickUsage,
       );
-      if (gateResult?.kind === 'applied') {
-        gate = gateResult;
+      if (gateAttempt?.kind === 'applied') {
+        gate = gateAttempt;
         deliveryInfo = {
           gateMode: gate.provider,
           legacyOutcome: gate.legacyOutcome,
           ...(gate.pInitiate === undefined ? {} : { pInitiate: gate.pInitiate }),
         };
-      } else if (gateResult?.kind === 'failed') {
+      } else if (gateAttempt?.kind === 'failed') {
         // Fail open: the deterministic policy's `generate` stands, attributed to
         // the gate that was attempted.
         deliveryInfo = {
-          gateMode: gateResult.provider,
-          legacyOutcome: gateResult.legacyOutcome,
+          gateMode: gateAttempt.provider,
+          legacyOutcome: gateAttempt.legacyOutcome,
           gateFailed: true,
         };
       }
@@ -566,15 +569,21 @@ export class Heartbeat {
     } finally {
       // Same audit discipline as the `score` branch: a judgment audits once the
       // tick's usage is known, and a reused verdict only when tokens were spent.
-      this.#appendGateAudit(gate, tickUsage);
+      this.#appendGateAudit(gateAttempt, tickUsage);
     }
   }
 
-  /** Append a completed (or memo-reused) gate judgment's audit line, if any. */
-  #appendGateAudit(gate: GateApplied | undefined, tickUsage: JevAuditTickUsage): void {
-    const entry = gate?.auditEntry;
+  /**
+   * Append a completed (or memo-reused) gate judgment's audit line, if any.
+   *
+   * An `applied` result carries its judgment; a `failed` result carries a line
+   * only when the failure was *remembered* and the tick went on to spend tokens
+   * under it, so the cost table sees those tokens without counting a judgment.
+   */
+  #appendGateAudit(result: GateResult | undefined, tickUsage: JevAuditTickUsage): void {
+    const entry = result?.kind === 'applied' ? result.auditEntry : result?.auditEntry;
     if (entry === undefined) return;
-    if (gate?.reused === true && !hasTickUsage(tickUsage)) return;
+    if (result?.kind === 'applied' && result.reused === true && !hasTickUsage(tickUsage)) return;
     if (hasTickUsage(tickUsage)) entry.tickUsage = tickUsage;
     this.#deps.audit?.append(entry);
   }
@@ -663,11 +672,32 @@ export class Heartbeat {
       silenceFactor: decision.breakdown.silenceFactor,
       heldStubCount: this.#deps.queue.size(session.id),
       sentThisHour: guardrails.sentThisHour,
+      sentToday: guardrails.sentToday,
     });
     if (!this.#gateMemo.shouldJudge(session.id, fingerprint, this.#deps.now())) {
       const verdict = this.#gateMemo.verdict(session.id);
-      // The last attempt failed, so there is nothing to reuse: stay fail-open.
-      if (verdict === undefined) return undefined;
+      if (verdict === undefined) {
+        // The remembered attempt failed: nothing to reuse, so stay fail-open —
+        // but attribute it to the gate that failed, not to `score`, and let the
+        // tick's token spend reach the audit stream through a memo line.
+        const failedProvider = this.#gateMemo.failedGate(session.id) ?? provider;
+        return {
+          kind: 'failed',
+          provider: failedProvider,
+          legacyOutcome,
+          auditEntry: hasTickUsage(tickUsage)
+            ? buildMemoAuditEntry(
+                session.id,
+                now,
+                this.#gateState(session, emotion, now, guardrails),
+                { outcome: legacyOutcome, provider: failedProvider, answers: {} },
+                decision,
+                legacyOutcome,
+                'memo_failed',
+              )
+            : undefined,
+        };
+      }
       decision.outcome = verdict.outcome;
       return {
         kind: 'applied',
@@ -725,7 +755,7 @@ export class Heartbeat {
         reason,
         source: gate.mode === 'llm' ? 'llm' : 'jev',
       });
-      this.#gateMemo.recordFailed(session.id, this.#deps.now());
+      this.#gateMemo.recordFailed(session.id, this.#deps.now(), provider);
       return { kind: 'failed', provider, legacyOutcome };
     }
 
@@ -780,8 +810,16 @@ export class Heartbeat {
         break;
       }
     }
+    const absenceMs = userAbsenceMs(readClocks(session, undefined), now);
     return {
-      idleMinutes: Math.max(0, Math.round((now - session.lastActivityAt) / 60_000)),
+      // How long the *user* has been absent. `lastActivityAt` also moves for our
+      // own outreach and for the host's turn-ends, which under `utility` would
+      // tell the gate "the user is here" right after we wrote to them. The
+      // transcript's last user message is the honest clock in both policies;
+      // a session with no user message is never gated, so the cap is a guard.
+      idleMinutes: Number.isFinite(absenceMs)
+        ? Math.max(0, Math.round(absenceMs / 60_000))
+        : Number.MAX_SAFE_INTEGER,
       lastValence: emotion.valence,
       lastArousal: emotion.arousal,
       socialNeed: emotion.socialNeed,
@@ -902,7 +940,7 @@ export class Heartbeat {
       }
       if (this.#deps.isStopped()) return;
     }
-    await this.#deps.send(candidate.sessionId, candidate.content);
+    await this.#deps.send(candidate.sessionId, candidate.content, { origin: 'outreach' });
     const now = this.#deps.now();
     this.#deps.sends.record(candidate.sessionId, now);
     this.#recordDelivered(candidate.sessionId, now, outcome);
@@ -996,6 +1034,12 @@ interface GateFailed {
   kind: 'failed';
   provider: GateProvider;
   legacyOutcome: DecisionOutcome;
+  /**
+   * Cost record for a *reused* failure (memo hit) that went on to spend tokens.
+   * A fresh failure writes no audit line: there was no completed judgment, and
+   * the failing call's own cost is not a judgment either.
+   */
+  auditEntry?: JevAuditEntry;
 }
 
 /** Result of one gate attempt: an applied override, a failure, or absent. */
@@ -1017,23 +1061,22 @@ function toJudgmentUsage(usage: CompletionUsage | undefined): JudgmentUsage | un
 }
 
 /** A fresh reciprocity state, mirroring `reciprocity.ts`'s `INITIAL_RECIPROCITY`. */
-const INITIAL_RECIPROCITY_STATE: ReciprocityState = {
-  engageEwma: 0.5,
-  unansweredStreak: 0,
-  resolvedCount: 0,
-  mutedUntil: null,
-};
+const INITIAL_RECIPROCITY_STATE: ReciprocityState = INITIAL_RECIPROCITY;
 
 /**
  * Express a utility verdict in the `DecisionBreakdown` shape every delivery and
  * audit path already speaks, so `utility` needs no parallel plumbing.
  *
- * The emotion factors are read from the live state (they are still recorded for
- * observability), while the four factors that actually decided the outcome carry
- * the utility arithmetic: `intensity` is the candidate's `value`, `timeFitness`
- * and `frequencyLimit` are its moment-quality factors, and `silenceFactor` is the
+ * The four factors that actually decided the outcome carry the utility
+ * arithmetic: `intensity` is the candidate's `value`, `timeFitness` and
+ * `frequencyLimit` are its moment-quality factors, and `silenceFactor` is the
  * ratio of absence to threshold, clamped — 1 means "at least as absent as the
- * threshold requires".
+ * threshold requires". The emotion fields (`valence`/`arousal`/`socialNeed`) are
+ * **zeroed** rather than echoed from the live state: under `utility` emotion is a
+ * tone layer, not an input to "when should we speak", and a breakdown that showed
+ * numbers which did not participate would invite reading them as causes. The
+ * prompt reads the live emotion directly from the context bundle, so nothing the
+ * model sees depends on this.
  */
 function utilityBreakdownFor(
   breakdown: UtilityBreakdown,
@@ -1247,6 +1290,19 @@ function buildAuditEntry(
  * a latency, since nothing was called. It is appended only when the tick went on
  * to spend tokens under the reused verdict.
  */
+/**
+ * Audit record for a tick that acted on a remembered gate *attempt* instead of
+ * asking the gate. Two shapes, both marked `memoHit` and without a latency since
+ * nothing was called:
+ *
+ * - `rule: 'memo'` — a verdict was reused; it carries the answers that produced it.
+ * - `rule: 'memo_failed'` — the remembered attempt *failed*, so the tick ran
+ *   fail-open on the legacy banding. It carries no answers, and calibration
+ *   counts only its cost, never a judgment or a gate call.
+ *
+ * Appended only when the tick went on to spend tokens; a memo hit that spent
+ * nothing has nothing to report.
+ */
 function buildMemoAuditEntry(
   sessionId: string,
   ts: number,
@@ -1254,10 +1310,11 @@ function buildMemoAuditEntry(
   verdict: GateVerdict,
   decision: DecisionResult,
   legacyOutcome: DecisionOutcome,
+  rule: 'memo' | 'memo_failed' = 'memo',
 ): JevAuditEntry {
   const mapped: GateMapping = {
     outcome: verdict.outcome,
-    rule: 'memo',
+    rule,
     choice: '',
     ...(verdict.pInitiate === undefined ? {} : { pInitiate: verdict.pInitiate }),
   };

@@ -18,6 +18,7 @@ import {
   BridgeArgvError,
   createBridgeServer,
   MAX_BODY_BYTES,
+  MAX_TURN_TEXT_CHARS,
   parseBridgeArgs,
   resolveBridgeArgs,
   type BridgeFetch,
@@ -317,6 +318,23 @@ describe('hermes-bridge HTTP entry', () => {
       }),
     );
     expect(runtime.sessions.get('s1')?.messages[0]?.metadata?.origin).toBe('unknown');
+
+    await bridge.close();
+  });
+
+  it('clips a turn-end text at the contract cap', async () => {
+    const { bridge, runtime } = setup();
+
+    const long = 'x'.repeat(MAX_TURN_TEXT_CHARS + 500);
+    const response = await bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        body: JSON.stringify({ type: 'turn-end', sessionId: 's1', assistantResponse: long }),
+      }),
+    );
+    expect(response.status).toBe(202);
+    expect(runtime.sessions.get('s1')?.messages[0]?.content).toHaveLength(MAX_TURN_TEXT_CHARS);
 
     await bridge.close();
   });

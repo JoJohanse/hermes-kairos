@@ -26,7 +26,14 @@ const MINUTE = 60_000;
 const INTERVAL = 15 * MINUTE;
 const T0 = 1_000_000_000;
 
-const BASE = { score: 0.54, timeFitness: 1, silenceFactor: 0.9, heldStubCount: 0, sentThisHour: 0 };
+const BASE = {
+  score: 0.54,
+  timeFitness: 1,
+  silenceFactor: 0.9,
+  heldStubCount: 0,
+  sentThisHour: 0,
+  sentToday: 0,
+};
 
 const DEFER_ANSWER: JudgmentResult = {
   answers: {
@@ -53,6 +60,9 @@ describe('gateFingerprint', () => {
     expect(gateFingerprint({ ...BASE, silenceFactor: 0.5 })).not.toBe(baseline);
     expect(gateFingerprint({ ...BASE, heldStubCount: 1 })).not.toBe(baseline);
     expect(gateFingerprint({ ...BASE, sentThisHour: 1 })).not.toBe(baseline);
+    // The gate reads `sendsToday` too: a send aging out of the 24h window changes
+    // the state the gate judged, so the verdict must not be reused unchanged.
+    expect(gateFingerprint({ ...BASE, sentToday: 1 })).not.toBe(baseline);
   });
 
   it('stays a string for a score that is not a number', () => {

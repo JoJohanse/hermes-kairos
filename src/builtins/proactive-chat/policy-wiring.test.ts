@@ -354,3 +354,90 @@ describe('snapshot v2 and the v1 migration', () => {
     }
   });
 });
+
+describe('the plugin wires the outcome stream into the policy', () => {
+  it('a user message clears the consecutive-unanswered streak', async () => {
+    // `noteUserPresence` is called from the plugin's `message:appended` handler.
+    // Without it a muted streak never lifts, and a user who comes back is still
+    // treated as one who ignores us. Seeded from a snapshot so the state is
+    // explicit, then observed through the only thing that matters: whether the
+    // policy will speak again.
+    const dataDir = makeDataDir();
+    const nowMs = new Date(2026, 0, 15, 18, 0, 0).getTime();
+    const sessionId = 'seed-session';
+    writeFileSync(
+      join(dataDir, `${PROACTIVE_CHAT_STATE_NAME}.json`),
+      JSON.stringify({
+        version: 2,
+        savedAt: nowMs,
+        sessions: {
+          [sessionId]: {
+            emotion: { valence: 0.7, arousal: 0.8, socialNeed: 0.5 },
+            sends: [],
+            queue: [],
+            reciprocity: { engageEwma: 0.5, unansweredStreak: 2, resolvedCount: 2, mutedUntil: null },
+            lastSeenAt: nowMs,
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const booted = await boot(
+      utilitySlice({ noSendAfterActivityMinutes: 0 }),
+      dataDir,
+      { now: () => nowMs },
+    );
+    try {
+      const session = booted.runtime.sessions.getOrCreate(sessionId);
+      session.messages.push({
+        id: 'u1', sessionId, role: 'user', content: 'hi', timestamp: nowMs - 30 * 3_600_000,
+      });
+      session.lastActivityAt = nowMs - 30 * 3_600_000;
+
+      // Streak 2 mutes `resume` outright, whatever the absence.
+      await booted.plugin.runOnce();
+      expect(booted.outbound).toHaveLength(0);
+
+      // The user speaks, which resets the streak; the same absence now sends.
+      // `utility` measures `recent_activity` from the transcript's last user
+      // message, so that is what has to be old, not `lastActivityAt`.
+      const back = booted.runtime.sessions.appendMessage(sessionId, 'user', 'back');
+      back.timestamp = nowMs - 30 * 3_600_000;
+      session.lastActivityAt = nowMs - 30 * 3_600_000;
+      await booted.plugin.runOnce();
+      expect(booted.outbound).toHaveLength(1);
+    } finally {
+      await booted.runtime.stop();
+    }
+  });
+
+  it('holds a second greeting while the first is still unresolved', async () => {
+    // `hasPending` is the plugin's view of the outcome stream; without it the
+    // policy would greet again on the next tick (the sim's 9-in-4-weeks bug).
+    const dataDir = makeDataDir();
+    let nowMs = new Date(2026, 0, 15, 18, 0, 0).getTime();
+    const booted = await boot(utilitySlice(), dataDir, { now: () => nowMs });
+    try {
+      const session = booted.runtime.sessions.create();
+      booted.runtime.sessions.appendMessage(session.id, 'user', 'hi');
+      const first = session.messages[0];
+      if (first) first.timestamp = nowMs - 30 * 3_600_000;
+      session.lastActivityAt = nowMs - 30 * 3_600_000;
+
+      await booted.plugin.runOnce();
+      expect(booted.outbound).toHaveLength(1);
+
+      // Two more ticks well past the silence threshold but inside the 24h
+      // engagement window: the delivery is still pending, so nothing more goes out.
+      nowMs += 60 * 60_000;
+      session.lastActivityAt = nowMs - 31 * 3_600_000;
+      await booted.plugin.runOnce();
+      await booted.plugin.runOnce();
+
+      expect(booted.outbound).toHaveLength(1);
+    } finally {
+      await booted.runtime.stop();
+    }
+  });
+});

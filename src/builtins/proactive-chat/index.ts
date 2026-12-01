@@ -294,7 +294,7 @@ export class ProactiveChatPlugin implements Plugin {
           historyTailMessages: config.context.historyTailMessages,
           timeZone: config.timezone.user,
         }),
-      send: (sessionId, content) => ctx.send(sessionId, content),
+      send: (sessionId, content, metadata) => ctx.send(sessionId, content, metadata),
       emit: (topic, payload) => {
         ctx.eventBus.emit(topic, payload);
       },

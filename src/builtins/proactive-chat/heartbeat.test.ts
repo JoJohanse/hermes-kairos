@@ -1666,6 +1666,50 @@ describe('Heartbeat (per-session pipeline)', () => {
       ]);
     });
 
+    it('a remembered gate failure still attributes the later delivery to the gate (F4)', async () => {
+      // The memo remembers the *failure* for one interval. A tick inside that
+      // interval must not re-attribute the delivery to `score`: that would move
+      // deliveries from a gate outage into the score bucket of the calibration
+      // table. The first tick must not deliver (a delivered tick retires the
+      // memo), so its transport fails — which also exercises the retry path.
+      const recorder = recordingOutcomes();
+      let judgeCalls = 0;
+      const jev: JevProvider = {
+        judge: async () => {
+          judgeCalls += 1;
+          throw new Error('jev down');
+        },
+      };
+      let failTransport = true;
+      const h = makeHarness({
+        slice: withGate(
+          generateSlice({ decision: { ...(generateSlice()['decision'] as object), cooldownMinutes: 0 } }),
+          { mode: 'jev', jevThreshold: 0.6 },
+        ),
+        jev,
+        outcomes: recorder.hooks,
+        startMs: atLocal(12, 0),
+        deliveryHandler: async () => {
+          if (failTransport) throw new Error('callback down');
+        },
+      });
+      const session = h.userSession('hi');
+
+      // First tick: the gate throws, the tick fails open, and the delivery itself
+      // fails — so the failure stays remembered and nothing was sent.
+      await h.tick(session, atLocal(12, 10));
+      expect(recorder.deliveries).toHaveLength(0);
+
+      // Second tick inside the interval reuses the remembered failure with no
+      // gate call, delivers, and must still name the gate that failed.
+      failTransport = false;
+      await h.tick(session, atLocal(12, 20));
+
+      expect(judgeCalls).toBe(1); // the second tick reused the remembered failure
+      expect(recorder.deliveries).toHaveLength(1);
+      expect(recorder.deliveries[0]).toMatchObject({ gateMode: 'jev', gateFailed: true });
+    });
+
     it('records a delegate delivery and none when the transport fails', async () => {
       const recorder = recordingOutcomes();
       const h = makeHarness({

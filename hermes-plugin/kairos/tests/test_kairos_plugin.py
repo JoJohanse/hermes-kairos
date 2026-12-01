@@ -1066,29 +1066,43 @@ def test_is_echo_keeps_every_live_marker_of_a_session():
 
 
 def test_forget_injection_drops_only_that_marker():
+    def line(marker):
+        return f"[kairos-proactive:{marker}]\nReach out to the user now"
+
     bridge.remember_injection("sess-1", "aa11", now=1000.0)
     bridge.remember_injection("sess-1", "bb22", now=1001.0)
 
     bridge.forget_injection("sess-1", "aa11")
-    assert bridge.is_echo("sess-1", "aa11", now=1002.0) is False
-    assert bridge.is_echo("sess-1", "bb22", now=1002.0) is True
+    assert bridge.is_echo("sess-1", line("aa11"), now=1002.0) is False
+    assert bridge.is_echo("sess-1", line("bb22"), now=1002.0) is True
 
     bridge.forget_injection("sess-1", "bb22")
-    assert bridge.is_echo("sess-1", "bb22", now=1002.0) is False
+    assert bridge.is_echo("sess-1", line("bb22"), now=1002.0) is False
+
+
+def test_is_echo_matches_the_marker_line_not_a_bare_id():
+    # Both lanes match the contract's `[kairos-proactive:<id>]` line (see
+    # `echo-guard.ts`), so a user typing the hex id is not mistaken for our turn.
+    bridge.remember_injection("sess-1", "aa11", now=1000.0)
+    assert bridge.is_echo("sess-1", "my code is aa11", now=1001.0) is False
+    assert bridge.is_echo("sess-1", "[kairos-proactive:aa11]", now=1001.0) is True
 
 
 def test_injection_registry_is_bounded():
+    def line(marker):
+        return f"[kairos-proactive:{marker}]"
+
     for index in range(bridge.MAX_TRACKED_INJECTIONS + 5):
         bridge.remember_injection(f"sess-{index}", "m", now=1000.0)
-    assert bridge.is_echo("sess-0", "m", now=1001.0) is False  # oldest session evicted
+    assert bridge.is_echo("sess-0", line("m"), now=1001.0) is False  # oldest session evicted
     newest_session = f"sess-{bridge.MAX_TRACKED_INJECTIONS + 4}"
-    assert bridge.is_echo(newest_session, "m", now=1001.0) is True
+    assert bridge.is_echo(newest_session, line("m"), now=1001.0) is True
 
     last = bridge.MAX_INJECTIONS_PER_SESSION + 2
     for index in range(last + 1):
         bridge.remember_injection("busy", f"m{index}", now=1000.0)
-    assert bridge.is_echo("busy", "m0", now=1001.0) is False  # oldest entries evicted
-    assert bridge.is_echo("busy", f"m{last}", now=1001.0) is True
+    assert bridge.is_echo("busy", line("m0"), now=1001.0) is False  # oldest entries evicted
+    assert bridge.is_echo("busy", line(f"m{last}"), now=1001.0) is True
 
 
 def test_hook_forwarder_drops_the_echo_of_our_own_directive():
@@ -1185,6 +1199,21 @@ def test_post_llm_call_is_forwarded_once_per_turn():
     assert first is not None and second is None
     assert third is not None and fourth is not None
     assert len(opener.requests) == 3
+
+
+def test_post_llm_call_dedupe_is_scoped_to_the_session():
+    """Two sessions may both use `turn_id=1` (a per-session counter)."""
+    ctx, result, _procs, opener = _register_with_fakes()
+    try:
+        a = ctx.hooks["post_llm_call"](session_key="sess-a", turn_id="1", assistant_response="a")
+        b = ctx.hooks["post_llm_call"](session_key="sess-b", turn_id="1", assistant_response="b")
+        a_again = ctx.hooks["post_llm_call"](session_key="sess-a", turn_id="1", assistant_response="a")
+    finally:
+        result["teardown"]()
+
+    assert a is not None and b is not None
+    assert a_again is None
+    assert len(opener.requests) == 2
 
 
 def test_unload_forgets_tracked_injections():
