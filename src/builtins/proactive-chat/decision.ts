@@ -46,31 +46,71 @@ export function parseClockToMinutes(value: string): number | undefined {
   return hours * 60 + minutes;
 }
 
-/** Local minutes since midnight for a timestamp. */
-export function minutesOfDay(nowMs: number): number {
-  const date = new Date(nowMs);
-  return date.getHours() * 60 + date.getMinutes();
+/**
+ * Local minutes since midnight for a timestamp — in the server's own zone, or in
+ * `timeZone` (an IANA name) when the user lives elsewhere. An unknown zone name
+ * throws; the config resolver rejects those before they reach here.
+ */
+export function minutesOfDay(nowMs: number, timeZone?: string): number {
+  if (timeZone === undefined || timeZone === '') {
+    const date = new Date(nowMs);
+    return date.getHours() * 60 + date.getMinutes();
+  }
+  let hour = 0;
+  let minute = 0;
+  for (const part of zonedFormatter(timeZone).formatToParts(new Date(nowMs))) {
+    if (part.type === 'hour') hour = Number(part.value);
+    else if (part.type === 'minute') minute = Number(part.value);
+  }
+  return hour * 60 + minute;
+}
+
+// One formatter per zone name, reused across calls: building one is the slow part.
+// This is memoization of a stateless object, not runtime state.
+const zonedFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function zonedFormatter(timeZone: string): Intl.DateTimeFormat {
+  let formatter = zonedFormatters.get(timeZone);
+  if (formatter === undefined) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    });
+    zonedFormatters.set(timeZone, formatter);
+  }
+  return formatter;
 }
 
 /**
- * Whether `nowMs` falls inside the quiet-hours window.
- * Supports windows that cross midnight (e.g. `23:30`–`07:00`).
+ * Whether `nowMs` falls inside the quiet-hours window, evaluated in `timeZone`
+ * when given (else the server's own clock). Supports windows that cross
+ * midnight (e.g. `23:30`–`07:00`).
  */
 export function isWithinQuietHours(
   nowMs: number,
   quietHours: { start: string; end: string },
+  timeZone?: string,
 ): boolean {
   const start = parseClockToMinutes(quietHours.start);
   const end = parseClockToMinutes(quietHours.end);
   if (start === undefined || end === undefined || start === end) return false;
-  const minute = minutesOfDay(nowMs);
+  const minute = minutesOfDay(nowMs, timeZone);
   if (start < end) return minute >= start && minute < end;
   return minute >= start || minute < end;
 }
 
-/** Fitness for the current local time, or `0` when no window matches. */
-export function timeFitnessAt(nowMs: number, windows: readonly ProactiveTimeWindow[]): number {
-  const minute = minutesOfDay(nowMs);
+/**
+ * Fitness for the current local time, or `0` when no window matches. `timeZone`
+ * selects the clock the windows are read on; omit it for the server's own.
+ */
+export function timeFitnessAt(
+  nowMs: number,
+  windows: readonly ProactiveTimeWindow[],
+  timeZone?: string,
+): number {
+  const minute = minutesOfDay(nowMs, timeZone);
   for (const window of windows) {
     if (minute >= window.startMinute && minute < window.endMinute) return window.fitness;
   }
@@ -97,6 +137,11 @@ export interface DecisionInput {
   sentThisHour: number;
   sentToday: number;
   config: ProactiveDecisionConfig;
+  /**
+   * IANA zone the quiet hours and time windows are read in. Omitted or empty
+   * means the server's own clock.
+   */
+  timeZone?: string;
 }
 
 /**
@@ -130,7 +175,7 @@ export function decide(input: DecisionInput): DecisionResult {
   // a session sits idle, so long-run reachability depends on it.
   const intensity =
     (input.emotion.valence + input.emotion.arousal + 3 * input.emotion.socialNeed) / 5;
-  const timeFitness = timeFitnessAt(now, windows);
+  const timeFitness = timeFitnessAt(now, windows, input.timeZone);
   const silenceFactor = silenceFactorFor(silenceMs);
   const frequencyLimit = Math.max(0.1, 1 - input.sentThisHour / config.maxPerHour);
   const score = intensity * timeFitness * silenceFactor * frequencyLimit;
@@ -174,7 +219,7 @@ export function decide(input: DecisionInput): DecisionResult {
 export function evaluateGuardrails(input: GuardrailInput): GuardrailVeto | null {
   const { config, now } = input;
 
-  if (isWithinQuietHours(now, config.quietHours)) return 'quiet_hours';
+  if (isWithinQuietHours(now, config.quietHours, input.timeZone)) return 'quiet_hours';
 
   const noSendMs = config.noSendAfterActivityMinutes * MINUTE_MS;
   if (input.lastMessageAt !== undefined && now - input.lastMessageAt < noSendMs) {

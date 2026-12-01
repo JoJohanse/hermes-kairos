@@ -72,7 +72,7 @@ export const DEFAULT_PROACTIVE_CHAT: ProactiveChatConfig = {
     noSendAfterActivityMinutes: 5,
     quietHours: { start: '23:30', end: '07:00' },
     timeWindows: [...DEFAULT_TIME_WINDOWS],
-    gate: { mode: 'score', jevThreshold: 0.6 },
+    gate: { mode: 'score', jevThreshold: 0.6, minIntervalMinutes: 15 },
   },
   emotion: {
     ...DEFAULT_EMOTION_DYNAMICS,
@@ -86,6 +86,7 @@ export const DEFAULT_PROACTIVE_CHAT: ProactiveChatConfig = {
   persistence: { enabled: true, saveIntervalTicks: DEFAULT_PERSISTENCE_SAVE_INTERVAL_TICKS },
   delivery: { mode: 'self' },
   outcomes: { engagementWindowHours: 24 },
+  timezone: { user: '' },
   // Deprecated placeholders retained so direct construction stays back-compatible.
   // The kernel only ever hands resolveProactiveChatConfig the raw user slice, so
   // these can never masquerade as user-provided values at resolve time.
@@ -212,6 +213,37 @@ function proactiveGateModeFrom(
   if (value === undefined) return fallback;
   if (value === 'score' || value === 'jev' || value === 'llm') return value;
   warn({ field, value, reason: "expected 'score', 'jev' or 'llm'; using default" });
+  return fallback;
+}
+
+/** Whether `value` names a time zone this runtime can resolve (`Asia/Shanghai`). */
+export function isKnownTimeZone(value: unknown): value is string {
+  if (typeof value !== 'string' || value === '') return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read `timezone.user`: a known IANA zone, or `''` for the server's own clock.
+ * An unknown name would make every clock read throw, so it is never honored.
+ */
+function userTimeZoneFrom(
+  source: Record<string, unknown>,
+  fallback: string,
+  warn: ConfigWarnHandler,
+): string {
+  const value = source['user'];
+  if (value === undefined) return fallback;
+  if (value === '' || isKnownTimeZone(value)) return value;
+  warn({
+    field: 'timezone.user',
+    value,
+    reason: 'expected a known IANA time zone such as Asia/Shanghai, or "" for server-local time; using default',
+  });
   return fallback;
 }
 
@@ -367,6 +399,27 @@ export function resolveProactiveChatConfig(
   const jevThreshold = jevThresholdInRange
     ? jevThresholdValue
     : defaults.decision.gate.jevThreshold;
+  const gateMinIntervalMinutesValue = numberField(
+    gate,
+    'minIntervalMinutes',
+    defaults.decision.gate.minIntervalMinutes,
+    warn,
+    'decision.gate.minIntervalMinutes',
+  );
+  warnIf(
+    warn,
+    'decision.gate.minIntervalMinutes',
+    gateMinIntervalMinutesValue,
+    gateMinIntervalMinutesValue < 0,
+    'must not be negative; using default',
+  );
+  const gateMinIntervalMinutes =
+    gateMinIntervalMinutesValue >= 0
+      ? gateMinIntervalMinutesValue
+      : defaults.decision.gate.minIntervalMinutes;
+
+  const timezone = asObject(root['timezone']);
+  const userTimeZone = userTimeZoneFrom(timezone, defaults.timezone.user, warn);
 
   const engagementWindowHoursValue = numberField(
     outcomes,
@@ -485,6 +538,7 @@ export function resolveProactiveChatConfig(
       gate: {
         mode: gateMode,
         jevThreshold,
+        minIntervalMinutes: gateMinIntervalMinutes,
       },
     },
     emotion: {
@@ -567,5 +621,6 @@ export function resolveProactiveChatConfig(
       mode: proactiveDeliveryModeFrom(delivery, 'mode', defaults.delivery.mode, warn, 'delivery.mode'),
     },
     outcomes: { engagementWindowHours },
+    timezone: { user: userTimeZone },
   };
 }

@@ -123,6 +123,26 @@ export interface ProactiveGateConfig {
   mode: ProactiveGateMode;
   /** Minimum `initiate` probability for a Jev `initiate` answer to send. */
   jevThreshold: number;
+  /**
+   * Minimum gap between two gate judgments of one session. A verdict is reused
+   * while the state the gate saw is unchanged; it is asked again sooner only
+   * after a user message or a delivery. `0` asks on every eligible tick.
+   */
+  minIntervalMinutes: number;
+}
+
+/**
+ * Time-zone configuration.
+ *
+ * Empty fields mean "the server's own clock", which is what every time-of-day
+ * rule used before this section existed.
+ */
+export interface ProactiveTimezoneConfig {
+  /**
+   * IANA zone the user lives in (`Asia/Shanghai`), driving quiet hours, time
+   * windows and the time-of-day label. Empty means server-local time.
+   */
+  user: string;
 }
 
 /** Emotion dynamics configuration. */
@@ -211,6 +231,7 @@ export interface ProactiveChatResolvedConfig {
   persistence: ProactivePersistenceConfig;
   delivery: ProactiveDeliveryConfig;
   outcomes: ProactiveOutcomesConfig;
+  timezone: ProactiveTimezoneConfig;
 }
 
 /** Payload for the `proactive:thought` event (emitted when a thought is sent). */

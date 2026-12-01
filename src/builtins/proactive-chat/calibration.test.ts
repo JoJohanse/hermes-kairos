@@ -258,4 +258,35 @@ describe('buildCalibration', () => {
     expect(metrics.cost.otherTokens).toBe(20);
     expect(metrics.cost.gateShare).toBeCloseTo(28 / 48, 10);
   });
+
+  it('counts a reused verdict as cost, never as a judgment or a gate call', () => {
+    const audits: CalibrationAuditLine[] = [
+      // The judgment.
+      { ...auditLine('s1', 1, 0.5), provider: 'llm', tickUsage: { gate: { inputTokens: 2, outputTokens: 1 } } },
+      // A later tick that reused the verdict and went on to generate.
+      {
+        ...auditLine('s1', 2, 0.5),
+        provider: 'llm',
+        memoHit: true,
+        tickUsage: { generation: { inputTokens: 10, outputTokens: 5 } },
+      },
+      // One that reused it and spent nothing: there is no such line in practice.
+      { ...auditLine('s1', 3, 0.5), provider: 'llm', memoHit: true },
+    ];
+    // The delivery happened under the reused verdict, so only that line is near it.
+    const outcomes = [deliveredLine('s1', 2, 'llm'), resolvedLine('s1', 2, 'engaged')];
+
+    const metrics = buildCalibration(audits, outcomes);
+
+    expect(metrics.judgments).toBe(1);
+    expect(metrics.cost.byMode.llm).toEqual({
+      gateCalls: 1,
+      gateTokens: 3,
+      otherTokens: 15,
+      deliveries: 1,
+    });
+    // The probability a reused verdict carries still calibrates its delivery.
+    expect(metrics.coverage).toBe(1);
+    expect(metrics.brier).toBeCloseTo(0.25, 10); // (0.5 - 1)^2
+  });
 });

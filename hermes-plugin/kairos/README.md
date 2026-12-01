@@ -137,8 +137,21 @@ node <plugin_dir>/../../dist/hermes-bridge/main.js \
 
 | Mode       | Sidecar callback          | Plugin action                                             | When to use |
 |------------|---------------------------|-----------------------------------------------------------|-------------|
-| `turn`     | `{kind:"inject", directive, sessionId, score}` | `ctx.inject_message(directive, role="user", session_key=<mapped>)` — the agent re-enters the conversation and writes its own reply | Agent should *think* before speaking (default). |
+| `turn`     | `{kind:"inject", directive, sessionId, score, marker}` | `ctx.inject_message(directive, role="user", session_key=<mapped>)` — the agent re-enters the conversation and writes its own reply | Agent should *think* before speaking (default). |
 | `verbatim` | `{kind:"send", content, sessionId, score}` | `hermes send --to <hermesSendTarget> <content>` — deliver the exact text | Fire-and-forget outbound where the sidecar already produced the final message. Requires `hermesSendTarget`. |
+
+### Self-echo guard (`turn` mode)
+
+The injected directive is a *user* turn, and hermes fires that turn's `pre_llm_call`
+back to this plugin with the directive as `user_message`. Forwarded, it would read as
+the user having just replied — the sidecar would resolve its own outreach as `engaged`
+within milliseconds and reset its emotion state. So the sidecar heads every directive
+with a marker line (`[kairos-proactive:<id>]`) and repeats the marker in the callback's
+`marker` field; the plugin remembers it per session and drops a `pre_llm_call` that
+quotes it within 120 s. The sidecar independently drops the same echo on its side, so
+either layer alone is enough — but both must be current: rebuild `dist/` and re-copy
+this plugin together (contract version 2). A dropped echo logs
+`[kairos] dropped the echo of our own directive (session=…)`.
 
 ### Routing truth (session_id vs session_key)
 
@@ -212,6 +225,8 @@ What this means in practice:
 | `verbatim delivery requested but hermesSendTarget is not configured` | Set `hermesSendTarget` (e.g. `telegram:me`); list targets with `hermes send --list`. |
 | `hermes send failed: ... WinError 193` | On Windows the resolver prefers `hermes.exe` over the npm `hermes.cmd` shim, which CreateProcess cannot launch directly. Install/keep a real `hermes.exe` on `PATH` (or wrap the `.cmd` via `cmd /c` in a custom setup). |
 | No events reach the sidecar | Check the `[kairos] event forward failed` logs. Forwards are 0.5 s-timeout best-effort; after 5 consecutive failures they pause for 60 s, then retry. |
+| `[kairos] dropped the echo of our own directive` | Expected, once per outreach in `turn` mode: the plugin recognised the turn its own directive triggered and did not forward it as a user message. |
+| Every outreach is resolved `engaged` within seconds | The echo guard is inactive: one side is older than contract version 2. Run `npm run build` and re-copy this plugin so both are current. |
 | Injection weirdness after config change | Unload/reload plugins (`hermes plugins disable kairos && hermes plugins enable kairos`); `on_unload` stops the sidecar and the listener. |
 
 ## Layout

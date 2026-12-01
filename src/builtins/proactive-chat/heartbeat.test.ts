@@ -795,8 +795,10 @@ describe('Heartbeat (per-session pipeline)', () => {
       expect(h.queue.size(session.id)).toBe(1);
       expect(h.sent).toHaveLength(0);
 
-      // Deterministic score stays 0.54 (< 0.6), so only the gate can promote.
-      await h.tick(session, atLocal(18, 40));
+      // Deterministic score stays below 0.6, so only the gate can promote. The
+      // minimum interval (15 min) has passed since the first judgment, so the
+      // gate is asked again; inside it the earlier `defer` would have been reused.
+      await h.tick(session, atLocal(18, 45));
 
       expect(h.sent).toEqual([{ sessionId: session.id, content: 'stub thought' }]);
       expect(eventsOf(h, 'proactive:thought')).toHaveLength(1);
@@ -1250,8 +1252,9 @@ describe('Heartbeat (per-session pipeline)', () => {
       await h.tick(session, atLocal(18, 30));
       expect(h.queue.size(session.id)).toBe(1);
 
-      // Deterministic score stays 0.54 (< 0.6), so only the gate can promote.
-      await h.tick(session, atLocal(18, 40));
+      // Deterministic score stays below 0.6, so only the gate can promote. The
+      // minimum interval has passed, so the gate is asked again (see `gate memo`).
+      await h.tick(session, atLocal(18, 45));
 
       expect(h.sent).toEqual([{ sessionId: session.id, content: 'stub thought' }]);
       expect(h.queue.size(session.id)).toBe(0);
@@ -1311,6 +1314,242 @@ describe('Heartbeat (per-session pipeline)', () => {
       });
       // LLM gate tokens stay out of the back-compat top-level `usage` field.
       expect(entries[0]?.usage).toBeUndefined();
+    });
+  });
+
+  describe('gate memo', () => {
+    /**
+     * `holdSlice` behind a Jev gate. `decision` and `gate` override individual
+     * fields of those sections; `slice` overrides the rest of the slice.
+     */
+    function jevSlice(
+      options: {
+        decision?: Record<string, unknown>;
+        gate?: Record<string, unknown>;
+        slice?: Record<string, unknown>;
+      } = {},
+    ): Record<string, unknown> {
+      const base = holdSlice(options.slice);
+      return withGate(
+        { ...base, decision: { ...(base['decision'] as Record<string, unknown>), ...options.decision } },
+        { mode: 'jev', jevThreshold: 0.6, ...options.gate },
+      );
+    }
+    const deferring = () =>
+      new MockJevProvider({ results: { answers: { gate: choiceAnswer('defer', 0.4) } } });
+
+    it('reuses the last verdict inside the interval instead of calling', async () => {
+      const jev = deferring();
+      const h = makeHarness({ slice: jevSlice(), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+      expect(jev.requests).toHaveLength(1);
+
+      // Fourteen more eligible ticks. The held stub changed the fingerprint, but
+      // a change only counts once the minimum interval has passed.
+      for (let minute = 1; minute <= 14; minute += 1) {
+        await h.tick(session, atLocal(18, 30 + minute));
+      }
+
+      expect(jev.requests).toHaveLength(1);
+      expect(h.queue.size(session.id)).toBe(1);
+    });
+
+    it('re-judges an unchanged state only after four intervals', async () => {
+      const jev = new MockJevProvider({ results: { answers: { gate: choiceAnswer('silent', 0.95) } } });
+      // A nearly flat emotion keeps the score in one bucket, so the fingerprint holds.
+      const h = makeHarness({
+        slice: jevSlice({ slice: { emotion: { socialNeedGrowthPerHour: 0.02 } } }),
+        jev,
+        startMs: atLocal(10, 30),
+      });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+      await h.tick(session, atLocal(18, 50)); // 20 min on: past one interval, short of four
+      expect(jev.requests).toHaveLength(1);
+
+      await h.tick(session, atLocal(19, 29));
+      expect(jev.requests).toHaveLength(1);
+
+      await h.tick(session, atLocal(19, 30)); // 60 min on
+      expect(jev.requests).toHaveLength(2);
+    });
+
+    it('asks afresh right after a user message, even inside the interval', async () => {
+      const jev = new MockJevProvider({
+        results: [
+          { answers: { gate: choiceAnswer('defer', 0.4) } },
+          { answers: { gate: choiceAnswer('initiate', 0.9) } },
+        ],
+      });
+      const h = makeHarness({ slice: jevSlice(), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+      await h.tick(session, atLocal(18, 30));
+      expect(jev.requests).toHaveLength(1);
+
+      // What the plugin does on `message:appended` for a user message.
+      h.heartbeat.forgetGateVerdict(session.id);
+      await h.tick(session, atLocal(18, 31));
+
+      expect(jev.requests).toHaveLength(2);
+      expect(h.sent).toEqual([{ sessionId: session.id, content: 'stub thought' }]);
+    });
+
+    it('asks afresh right after a delivery, so a `generate` verdict is never reused', async () => {
+      const jev = new MockJevProvider({ results: { answers: { gate: choiceAnswer('initiate', 0.9) } } });
+      // A one-minute cooldown and hourly room for a second send.
+      const h = makeHarness({
+        slice: jevSlice({ decision: { cooldownMinutes: 1, maxPerHour: 4 } }),
+        jev,
+        startMs: atLocal(10, 30),
+      });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+      await h.tick(session, atLocal(18, 31));
+
+      expect(jev.requests).toHaveLength(2);
+      expect(h.sent).toHaveLength(2);
+    });
+
+    it('does not retry a failed gate before the interval, and fails open meanwhile', async () => {
+      const jev: JevProvider = { judge: vi.fn(async () => {
+        throw new Error('jev down');
+      }) };
+      const h = makeHarness({ slice: jevSlice(), jev, startMs: atLocal(10, 30) });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+      await h.tick(session, atLocal(18, 31));
+
+      expect(jev.judge).toHaveBeenCalledTimes(1);
+      expect(eventsOf(h, 'jev:error')).toHaveLength(1);
+      // Fail-open: the legacy HOLD band queued its stub on the first tick.
+      expect(h.queue.size(session.id)).toBe(1);
+
+      await h.tick(session, atLocal(18, 45));
+
+      expect(jev.judge).toHaveBeenCalledTimes(2);
+      expect(eventsOf(h, 'jev:error')).toHaveLength(2);
+    });
+
+    it('keeps one memory per session', async () => {
+      const jev = deferring();
+      const h = makeHarness({ slice: jevSlice(), jev, startMs: atLocal(10, 30) });
+      const first = h.userSession('hi');
+      const second = h.userSession('hello');
+
+      await h.tick(first, atLocal(18, 30));
+      await h.tick(second, atLocal(18, 30));
+      // The first session's memory does not answer for the second, and vice versa:
+      // each was judged once, and the first is not re-asked inside its interval.
+      await h.tick(first, atLocal(18, 31));
+
+      expect(
+        jev.requests.map((request) => (request.state as Record<string, unknown>)['recentUserMessage']),
+      ).toEqual(['hi', 'hello']);
+    });
+
+    it('asks on every eligible tick when the interval is zero', async () => {
+      const jev = deferring();
+      const h = makeHarness({
+        slice: jevSlice({ gate: { minIntervalMinutes: 0 } }),
+        jev,
+        startMs: atLocal(10, 30),
+      });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+      await h.tick(session, atLocal(18, 30));
+
+      expect(jev.requests).toHaveLength(2);
+    });
+
+    it('writes no audit line for a reused verdict that spent nothing', async () => {
+      const entries: JevAuditEntry[] = [];
+      const jev = deferring();
+      const h = makeHarness({
+        slice: jevSlice(), jev, startMs: atLocal(10, 30),
+        audit: { append: (record) => entries.push(record) },
+      });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+      await h.tick(session, atLocal(18, 31));
+
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.memoHit).toBeUndefined();
+    });
+
+    it('audits a reused verdict when the tick spent tokens under it, without a latency', async () => {
+      const llm = new StubLlm(async (req: CompletionRequest) =>
+        req.system === GATE_SYSTEM_PROMPT
+          ? { content: '{"choice":"defer","pInitiate":0.4}', usage: { inputTokens: 2, outputTokens: 2 } }
+          : { content: '{"valence":0.9,"arousal":0.9,"socialNeed":0.9}', usage: { inputTokens: 1, outputTokens: 1 } },
+      );
+      const entries: JevAuditEntry[] = [];
+      const h = makeHarness({
+        slice: withGate(holdSlice({ emotion: { useLlmAssessment: true } }), { mode: 'llm', jevThreshold: 0.6 }),
+        llm,
+        audit: { append: (record) => entries.push(record) },
+        startMs: atLocal(10, 30),
+      });
+      const session = h.userSession('hi');
+
+      await h.tick(session, atLocal(18, 30));
+      await h.tick(session, atLocal(18, 31));
+
+      // Asked once; the second tick only ran its assessment under the reused verdict.
+      expect(h.llm.requests.filter((request) => request.system === GATE_SYSTEM_PROMPT)).toHaveLength(1);
+      expect(entries).toHaveLength(2);
+      expect(typeof entries[0]?.latencyMs).toBe('number');
+      expect(entries[0]?.memoHit).toBeUndefined();
+      expect(entries[1]).toMatchObject({
+        memoHit: true,
+        mappedOutcome: 'hold',
+        legacyOutcome: 'generate',
+        questions: [],
+        answers: { gate: { type: 'choice', choice: 'defer', probabilities: { initiate: 0.4 }, confidence: 1 } },
+        tickUsage: { assessment: { inputTokens: 1, outputTokens: 1 } },
+      });
+      expect(entries[1]?.latencyMs).toBeUndefined();
+      expect(entries[1]?.usage).toBeUndefined();
+    });
+
+    it('vetoes on the quiet hours of the user time zone, before any gate call', async () => {
+      const jev = deferring();
+      // 18:10 UTC is 02:10 the next day in Shanghai, inside the default quiet hours.
+      const instant = Date.UTC(2026, 0, 15, 18, 10);
+      const h = makeHarness({
+        slice: { ...jevSlice(), timezone: { user: 'Asia/Shanghai' } },
+        jev,
+        startMs: instant - 8 * 3_600_000,
+      });
+      const session = h.userSession('hello');
+
+      await h.tick(session, instant);
+
+      expect(jev.requests).toHaveLength(0);
+      expect(eventsOf(h, 'proactive:skipped')).toEqual([{ sessionId: session.id, reason: 'quiet_hours' }]);
+    });
+
+    it('tells the gate the hour of the user time zone', async () => {
+      const jev = deferring();
+      // 10:30 UTC is 18:30 in Shanghai: the evening window, wherever the server runs.
+      const instant = Date.UTC(2026, 0, 15, 10, 30);
+      const h = makeHarness({
+        slice: { ...jevSlice(), timezone: { user: 'Asia/Shanghai' } },
+        jev,
+        startMs: instant - 8 * 3_600_000,
+      });
+      const session = h.userSession('hello');
+
+      await h.tick(session, instant);
+
+      expect(jev.requests).toHaveLength(1);
+      expect((jev.requests[0]?.state as Record<string, unknown>)['hourOfDay']).toBe(18);
     });
   });
 

@@ -15,11 +15,18 @@ import { JsonlLog, nodeJsonlFs, type JsonlFs } from './jsonl-log.js';
 /** File name (under `dataDir`) holding the audit stream. */
 export const JEV_AUDIT_FILE_NAME = 'jev-audit.jsonl';
 
-/** Default rotation threshold in bytes (512 KiB). */
-export const DEFAULT_JEV_AUDIT_MAX_BYTES = 512 * 1024;
+/**
+ * Default rotation threshold in bytes (4 MiB). Rotation keeps the last
+ * {@link DEFAULT_JEV_AUDIT_KEEP_LINES} lines, so the cap has to leave room for
+ * them: a real line measures 400–700 bytes, and the cap allows 2 KiB each.
+ */
+export const DEFAULT_JEV_AUDIT_MAX_BYTES = 4 * 1024 * 1024;
 
-/** Default number of trailing lines retained after rotation. */
-export const DEFAULT_JEV_AUDIT_KEEP_LINES = 200;
+/**
+ * Default number of trailing lines retained after rotation. Judgments are sparse
+ * (the gate memo asks a few times an hour at most), so 2000 lines span weeks.
+ */
+export const DEFAULT_JEV_AUDIT_KEEP_LINES = 2000;
 
 /** Subset of a {@link DecisionBreakdown} recorded for observability. */
 export interface JevAuditBreakdown {
@@ -71,6 +78,12 @@ export interface JevAuditEntry {
    * report's cost table reads this; `usage` above is kept for back-compat).
    */
   tickUsage?: JevAuditTickUsage;
+  /**
+   * True on a line that recorded no judgment: the tick reused an earlier verdict
+   * (see `gate-memo.ts`) and then spent tokens, which the cost table must still
+   * see. Such lines are not judgments and have no latency.
+   */
+  memoHit?: true;
 }
 
 /** Minimal append-only sink the heartbeat writes audit records to. */
@@ -90,9 +103,9 @@ export interface JevAuditOptions {
   dataDir: string;
   /** Injectable filesystem. Defaults to the real `node:fs`. */
   fs?: JevAuditFs;
-  /** Rotate when the file exceeds this many bytes. Defaults to 512 KiB. */
+  /** Rotate when the file exceeds this many bytes. Defaults to 4 MiB. */
   maxBytes?: number;
-  /** Lines retained after rotation. Defaults to 200. */
+  /** Lines retained after rotation. Defaults to 2000. */
   keepLines?: number;
   /** Warning sink for tolerated I/O failures. Defaults to `console.warn`. */
   onWarn?: (message: string, error?: unknown) => void;

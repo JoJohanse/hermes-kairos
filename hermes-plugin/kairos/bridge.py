@@ -31,6 +31,15 @@ Runtime shape::
 Every hook / network / subprocess failure is swallowed and logged: a plugin must
 never break the host it is attached to.
 
+Self-echo guard
+---------------
+In ``turn`` mode the directive is injected as a *user* turn, and hermes fires that
+turn's ``pre_llm_call`` back to this plugin with the directive as ``user_message``.
+Forwarded, it would read as a fresh user message. The sidecar stamps every
+directive with a marker and repeats it in the callback's ``marker`` field;
+:meth:`CallbackServer.dispatch` remembers it and :class:`HookForwarder` drops a
+``pre_llm_call`` that quotes it (see :func:`is_echo`).
+
 Session routing (F1)
 --------------------
 hermes has two distinct identifiers:
@@ -116,6 +125,10 @@ __all__ = [
     "record_session_store",
     "get_session_store",
     "clear_session_store",
+    "remember_injection",
+    "forget_injection",
+    "is_echo",
+    "clear_injections",
     "resolve_session_key_from_store",
     "register",
     "DEFAULT_PORT",
@@ -132,6 +145,7 @@ __all__ = [
     "MAX_BODY_BYTES",
     "STATUS_UNSUPPORTED_MEDIA_TYPE",
     "STATUS_PAYLOAD_TOO_LARGE",
+    "ECHO_WINDOW_SEC",
     "REQUIRED_CONTENT_TYPE",
     "TOKEN_DISABLED_VALUE",
     "SIDECAR_ARGV_FLAGS",
@@ -499,6 +513,87 @@ def clear_session_store() -> None:
     global _SESSION_STORE
     with _SESSION_STORE_LOCK:
         _SESSION_STORE = None
+
+
+# --- self-echo guard ---------------------------------------------------------
+# In ``turn`` mode a directive is injected with ``role="user"`` and hermes runs it
+# as an ordinary turn, whose ``pre_llm_call`` arrives back here carrying the
+# directive as ``user_message``. Forwarded, it would read as the user having just
+# spoken: the sidecar resets its emotion state, resolves the outreach as
+# ``engaged`` within milliseconds, and shows the gate our own words as the user's
+# last message. Every accepted injection is therefore remembered by the marker the
+# sidecar stamped on it, and a ``pre_llm_call`` quoting one of this session's
+# markers shortly afterwards is our own directive and is dropped. The sidecar
+# drops the same echo on its side (``src/hermes-bridge/echo-guard.ts``); this is
+# the earlier line of defence.
+ECHO_WINDOW_SEC = 120.0
+MAX_TRACKED_INJECTIONS = 200
+MAX_INJECTIONS_PER_SESSION = 16
+
+# session_id -> [(marker, injected_at), ...], newest last.
+_INJECTIONS: "OrderedDict[str, List[Tuple[str, float]]]" = OrderedDict()
+_INJECTIONS_LOCK = threading.Lock()
+
+
+def remember_injection(session_id: str, marker: str, now: Optional[float] = None) -> None:
+    """Remember the ``marker`` of a directive about to be injected into ``session_id``."""
+    sid, mark = str(session_id or "").strip(), str(marker or "").strip()
+    if not sid or not mark:
+        return
+    at = time.time() if now is None else now
+    with _INJECTIONS_LOCK:
+        live = _live_injections(sid, at)
+        live.append((mark, at))
+        del live[:-MAX_INJECTIONS_PER_SESSION]
+        _INJECTIONS[sid] = live
+        _INJECTIONS.move_to_end(sid)
+        while len(_INJECTIONS) > MAX_TRACKED_INJECTIONS:
+            _INJECTIONS.popitem(last=False)
+
+
+def forget_injection(session_id: str, marker: str) -> None:
+    """Drop a remembered injection whose ``inject_message`` did not succeed."""
+    sid, mark = str(session_id or "").strip(), str(marker or "").strip()
+    with _INJECTIONS_LOCK:
+        live = _INJECTIONS.get(sid)
+        if live is None:
+            return
+        remaining = [entry for entry in live if entry[0] != mark]
+        if remaining:
+            _INJECTIONS[sid] = remaining
+        else:
+            _INJECTIONS.pop(sid, None)
+
+
+def is_echo(session_id: str, text: str, now: Optional[float] = None) -> bool:
+    """Whether ``text`` quotes a marker injected into ``session_id`` within the window."""
+    sid = str(session_id or "").strip()
+    if not sid or not text:
+        return False
+    at = time.time() if now is None else now
+    with _INJECTIONS_LOCK:
+        return any(mark in text for mark, _injected_at in _live_injections(sid, at))
+
+
+def clear_injections() -> None:
+    """Forget every remembered injection (tests / plugin unload)."""
+    with _INJECTIONS_LOCK:
+        _INJECTIONS.clear()
+
+
+def _live_injections(session_id: str, at: float) -> List[Tuple[str, float]]:
+    """That session's injections still inside the window, pruned in place.
+
+    The caller holds :data:`_INJECTIONS_LOCK`. Several are kept per session on
+    purpose: a turn the host queued while the agent was busy can echo an earlier
+    outreach after a later one was already injected.
+    """
+    live = [entry for entry in _INJECTIONS.get(session_id, ()) if at - entry[1] <= ECHO_WINDOW_SEC]
+    if live:
+        _INJECTIONS[session_id] = live
+    else:
+        _INJECTIONS.pop(session_id, None)
+    return live
 
 
 def _entry_session_key(entry: Any) -> str:
@@ -1099,11 +1194,20 @@ class CallbackServer:
             content = str(data.get("directive") or data.get("content") or "").strip()
             if not content:
                 return 400, {"ok": False, "error": "missing directive"}
+            # Remember the marker BEFORE injecting: the host may run the injected
+            # turn on another thread, and its pre_llm_call must already see it.
+            # Forgotten again below when the injection did not succeed.
+            marker = str(data.get("marker") or "").strip()
+            tracked = bool(marker and session_id)
+            if tracked:
+                remember_injection(session_id, marker)
             try:
                 injected = bool(self.on_inject(content, session_id))
             except Exception as exc:
                 self.log(f"inject callback raised (ignored): {exc}")
                 injected = False
+            if tracked and not injected:
+                forget_injection(session_id, marker)
             self.log(f"inject_message -> {injected} (session={session_id or '-'})")
             if not injected:
                 self.log(
@@ -1284,13 +1388,19 @@ def build_event(hook: str, payload: MappingLike, *, now: Optional[Callable[[], f
 
 
 class HookForwarder:
-    """Signature-tolerant hook callbacks that forward activity to the sidecar."""
+    """Signature-tolerant hook callbacks that forward activity to the sidecar.
+
+    ``pre_llm_call`` is checked against the echo guard first: the turn our own
+    injected directive triggers arrives here as a user message and is dropped.
+    """
 
     def __init__(self, forward: Callable[[Dict[str, Any]], Any], log: Optional[LogFn] = None,
-                 now: Optional[Callable[[], float]] = None) -> None:
+                 now: Optional[Callable[[], float]] = None,
+                 is_echo: Callable[[str, str, Optional[float]], bool] = is_echo) -> None:
         self._forward = forward
         self.log = _resolve_log(log)
         self._now = now
+        self._is_echo = is_echo
 
     def on_session_start(self, **payload: Any) -> Optional[Dict[str, Any]]:
         return self._dispatch("on_session_start", payload)
@@ -1299,7 +1409,24 @@ class HookForwarder:
         return self._dispatch("on_session_end", payload)
 
     def pre_llm_call(self, **payload: Any) -> Optional[Dict[str, Any]]:
+        try:
+            echoed = self._is_our_echo(payload)
+        except Exception as exc:  # the guard itself must never break a hook
+            self.log(f"echo check failed (ignored): {exc}")
+            echoed = False
+        if echoed:
+            self.log(f"dropped the echo of our own directive (session={session_key_from(payload)})")
+            return None
         return self._dispatch("pre_llm_call", payload)
+
+    def _is_our_echo(self, payload: Dict[str, Any]) -> bool:
+        session_id = session_key_from(payload)
+        if not session_id:
+            return False
+        text = extract_last_user_message(payload)
+        if not text:
+            return False
+        return bool(self._is_echo(session_id, text, self._now() if self._now is not None else None))
 
     def _dispatch(self, hook: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         try:
@@ -1727,6 +1854,10 @@ def register(
             release_owner_slot(data_dir)
         except Exception as exc:
             logger(f"owner slot release failed (ignored): {exc}")
+        try:
+            clear_injections()
+        except Exception as exc:
+            logger(f"injection registry clear failed (ignored): {exc}")
 
     try:
         ctx.on_unload(teardown)

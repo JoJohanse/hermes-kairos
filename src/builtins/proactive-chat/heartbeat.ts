@@ -27,6 +27,7 @@ import type { ContextBundle } from './context.js';
 import {
   decide,
   evaluateGuardrails,
+  minutesOfDay,
   ONE_DAY_MS,
   ONE_HOUR_MS,
   type DecisionResult,
@@ -35,6 +36,7 @@ import {
 import { buildDelegateDirective } from './delegate.js';
 import type { RescoreResult } from './delayed-queue.js';
 import { mergeEmotionAssessment, parseEmotionAssessment } from './emotion.js';
+import { GateMemo, gateFingerprint, type GateVerdict } from './gate-memo.js';
 import type { GateProvider, JevAuditEntry, JevAuditSink, JevAuditTickUsage } from './jev-audit.js';
 import type { DeliveredOutcomeEvent, OutcomeGateMode } from './outcomes.js';
 import {
@@ -134,9 +136,23 @@ export interface HeartbeatDeps {
  */
 export class Heartbeat {
   readonly #deps: HeartbeatDeps;
+  /** Per-session memory of the last gate judgment (see `gate-memo.ts`). */
+  readonly #gateMemo: GateMemo;
 
   constructor(deps: HeartbeatDeps) {
     this.#deps = deps;
+    this.#gateMemo = new GateMemo({
+      minIntervalMs: deps.config.decision.gate.minIntervalMinutes * 60_000,
+    });
+  }
+
+  /**
+   * Drop the session's remembered gate verdict, so the next eligible tick asks
+   * afresh. Called when a user message arrives: what the gate reads first — the
+   * user's last words and presence — has just changed.
+   */
+  forgetGateVerdict(sessionId: string): void {
+    this.#gateMemo.forget(sessionId);
   }
 
   /**
@@ -175,6 +191,8 @@ export class Heartbeat {
       sentThisHour: sends.filter((at) => now - at < ONE_HOUR_MS).length,
       sentToday: sends.filter((at) => now - at < ONE_DAY_MS).length,
       config: config.decision,
+      // Quiet hours and time windows follow the user's clock when one is configured.
+      timeZone: config.timezone.user,
     };
 
     // 1. Hard guardrails first: a vetoed tick never spends an LLM call.
@@ -316,9 +334,11 @@ export class Heartbeat {
     } finally {
       // Append the audit line last so it can carry the generation usage produced
       // by the delivery branch above (F-COST). Only a completed judgment audits;
-      // a failed/absent gate leaves `auditEntry` undefined.
+      // a failed/absent gate leaves `auditEntry` undefined. A reused verdict is
+      // not a judgment: it is audited only when the tick went on to spend tokens
+      // under it, so the cost table still sees every call.
       const entry = gate?.auditEntry;
-      if (entry !== undefined) {
+      if (entry !== undefined && (gate?.reused !== true || hasTickUsage(tickUsage))) {
         if (hasTickUsage(tickUsage)) entry.tickUsage = tickUsage;
         this.#deps.audit?.append(entry);
       }
@@ -364,6 +384,39 @@ export class Heartbeat {
 
     const provider: GateProvider = gate.mode === 'llm' ? 'llm' : 'jev';
     const legacyOutcome = decision.outcome;
+
+    // The memo: while the state the gate judges is unchanged, its last verdict
+    // stands and no call is made.
+    const fingerprint = gateFingerprint({
+      score: decision.score,
+      timeFitness: decision.breakdown.timeFitness,
+      silenceFactor: decision.breakdown.silenceFactor,
+      heldStubCount: this.#deps.queue.size(session.id),
+      sentThisHour: guardrails.sentThisHour,
+    });
+    if (!this.#gateMemo.shouldJudge(session.id, fingerprint, this.#deps.now())) {
+      const verdict = this.#gateMemo.verdict(session.id);
+      // The last attempt failed, so there is nothing to reuse: stay fail-open.
+      if (verdict === undefined) return undefined;
+      decision.outcome = verdict.outcome;
+      return {
+        kind: 'applied',
+        outcome: verdict.outcome,
+        ...(verdict.pInitiate === undefined ? {} : { pInitiate: verdict.pInitiate }),
+        provider: verdict.provider,
+        legacyOutcome,
+        reused: true,
+        auditEntry: buildMemoAuditEntry(
+          session.id,
+          now,
+          this.#gateState(session, emotion, now, guardrails),
+          verdict,
+          decision,
+          legacyOutcome,
+        ),
+      };
+    }
+
     const state = this.#gateState(session, emotion, now, guardrails);
     const questions = buildGateQuestions();
     const startedAt = this.#deps.now();
@@ -402,11 +455,23 @@ export class Heartbeat {
         reason,
         source: gate.mode === 'llm' ? 'llm' : 'jev',
       });
+      this.#gateMemo.recordFailed(session.id, this.#deps.now());
       return { kind: 'failed', provider, legacyOutcome };
     }
 
     const latencyMs = Math.max(0, this.#deps.now() - startedAt);
     decision.outcome = mapped.outcome;
+    this.#gateMemo.recordJudged(
+      session.id,
+      fingerprint,
+      {
+        outcome: mapped.outcome,
+        ...(mapped.pInitiate === undefined ? {} : { pInitiate: mapped.pInitiate }),
+        provider,
+        answers,
+      },
+      this.#deps.now(),
+    );
     const auditEntry = buildAuditEntry(
       session.id,
       now,
@@ -450,7 +515,7 @@ export class Heartbeat {
       lastValence: emotion.valence,
       lastArousal: emotion.arousal,
       socialNeed: emotion.socialNeed,
-      hourOfDay: new Date(now).getHours(),
+      hourOfDay: Math.floor(minutesOfDay(now, this.#deps.config.timezone.user) / 60),
       heldStubCount: this.#deps.queue.size(session.id),
       sendsLastHour: guardrails.sentThisHour,
       sendsToday: guardrails.sentToday,
@@ -518,6 +583,8 @@ export class Heartbeat {
     this.#deps.sends.record(session.id, now);
     this.#recordDelivered(session.id, now, outcome);
     this.#deps.persist?.();
+    // An outreach just went out: whatever the gate decided before no longer applies.
+    this.#gateMemo.forget(session.id);
   }
 
   /** Build a bundle and ask the LLM for content; `undefined` if unbuildable. */
@@ -579,6 +646,8 @@ export class Heartbeat {
     });
     // Keep cooldown/cap state crash-safe: persist immediately after a send.
     this.#deps.persist?.();
+    // An outreach just went out: whatever the gate decided before no longer applies.
+    this.#gateMemo.forget(candidate.sessionId);
   }
 
   /** Append a `delivered` outcome line (no-op when the stream is disabled). */
@@ -646,6 +715,8 @@ interface GateApplied {
   provider: GateProvider;
   /** The banded outcome before the override (for the outcome stream). */
   legacyOutcome: DecisionOutcome;
+  /** True when no call was made and the memo's earlier verdict was reused. */
+  reused?: boolean;
   /** Completed judgment record, appended once the tick's usage is known. */
   auditEntry: JevAuditEntry;
 }
@@ -850,5 +921,43 @@ function buildAuditEntry(
     latencyMs,
   };
   if (usage !== undefined) entry.usage = usage;
+  return entry;
+}
+
+/**
+ * Audit record for a tick that acted on a remembered verdict instead of asking
+ * the gate. The same shape as a judgment's record, marked `memoHit` and without
+ * a latency, since nothing was called. It is appended only when the tick went on
+ * to spend tokens under the reused verdict.
+ */
+function buildMemoAuditEntry(
+  sessionId: string,
+  ts: number,
+  state: Record<string, unknown>,
+  verdict: GateVerdict,
+  decision: DecisionResult,
+  legacyOutcome: DecisionOutcome,
+): JevAuditEntry {
+  const mapped: GateMapping = {
+    outcome: verdict.outcome,
+    rule: 'memo',
+    choice: '',
+    ...(verdict.pInitiate === undefined ? {} : { pInitiate: verdict.pInitiate }),
+  };
+  const entry = buildAuditEntry(
+    sessionId,
+    ts,
+    state,
+    {},
+    verdict.answers,
+    mapped,
+    decision,
+    legacyOutcome,
+    verdict.provider,
+    0,
+    undefined,
+  );
+  delete entry.latencyMs;
+  entry.memoHit = true;
   return entry;
 }

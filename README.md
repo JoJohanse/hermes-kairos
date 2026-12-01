@@ -17,6 +17,7 @@
 - [Run](#run)
 - [Test](#test)
 - [Calibration report](#calibration-report)
+- [Baseline simulation](#baseline-simulation)
 - [Install as a hermes-agent plugin](#install-as-a-hermes-agent-plugin)
   - [Delivery modes](#delivery-modes)
   - [Prerequisites](#prerequisites)
@@ -88,6 +89,15 @@ npm test         # vitest run (colocated *.test.ts)
 npm run report                    # reads .hermes-data/, writes .hermes-data/reports/calibration-*.{json,md}
 npm run report -- --data-dir DIR  # custom data dir
 ```
+
+## Baseline simulation
+
+```bash
+npm run sim                   # nine scripted weeks through the real heartbeat; exit 1 on a drift
+npm run sim -- --scenario G1  # one scenario
+```
+
+Every scenario carries the numbers it produced when it was written down — how many sends a week, when the first one lands, how often the gate was asked — so a change to the decision code that moves them fails here first. Clocks are pinned to UTC, so the numbers hold on any machine. The scenarios are described under [How send timing is computed](#how-send-timing-is-computed).
 
 ---
 
@@ -199,6 +209,7 @@ The `deliveryMode` setting decides who writes the proactive message:
 > The sidecar binds to `127.0.0.1` only; a token is generated automatically by default — set `token: "none"` explicitly to disable auth (**not recommended**).
 
 - The plugin's own state (emotion / HOLD queue / cooldown counters) persists under `storage.dataDir` (default `.hermes-data/`) and survives restarts.
+- **Rebuild the sidecar and the plugin together** (`npm run build`, then re-copy `hermes-plugin/kairos`). In `turn` mode hermes runs each directive as a user turn and echoes that turn back through `pre_llm_call`; the directive carries a marker line (`[kairos-proactive:…]`) and both the plugin and the sidecar drop the echo, so an outreach never reads as the user having replied. The guard only works when both sides are current (contract version 2).
 - Full reference (routing details, verbatim mode, troubleshooting table): [`hermes-plugin/kairos/README.md`](hermes-plugin/kairos/README.md)
 
 ---
@@ -242,6 +253,11 @@ reference.
 
 Set `JEV_API_KEY` (or `CMD_API_KEY`) and `plugins.proactiveChat.decision.gate.mode: "jev"` to enable the Jev gate; see the plugin README for details.
 
+Two settings apply to every mode:
+
+- `decision.gate.minIntervalMinutes` (default `15`) — how long a gate verdict is reused while the session's state is unchanged. The gate is asked again as soon as the user says something or an outreach goes out, after one interval once the state changes, and after an hour if nothing changes. `0` asks on every eligible tick. With the default, a silent week costs about 16 gate calls a day instead of one per heartbeat.
+- `timezone.user` (default: the server's own clock) — the IANA zone, such as `Asia/Shanghai`, in which quiet hours and time windows are read. Set it whenever the server does not live in the user's zone.
+
 > Note: up to 200 characters of your last user message are sent to the gate provider (Jev, or your configured LLM in `llm` mode) and persisted in `jev-audit.jsonl` for calibration — scrub that file to erase user text.
 >
 > Each successful delivery also appends a privacy-safe outcome line (ids, timestamps and probabilities only — never message text) to `jev-outcomes.jsonl`; a later user reply resolves it `engaged`, otherwise a tick sweeps it `ignored` after `outcomes.engagementWindowHours` (default 24).
@@ -282,14 +298,17 @@ such a window after the 6h mark wins. Practical shape: chat ends at noon →
 first outreach ≈ 6.25h later at the next 1.0-fitness window (18:15); chat
 ends after 16:00 → the silence carries into the next morning window (07:00).
 
-**Mechanism 2 — repeat sends are not ladder-reset.** The `silenceMs` axis is
-*time since the session's last message of any role* — the plugin's own sends
-do **not** reset it. After a first send the session is already in the 0.9
-ladder band, so later sends are paced only by `cooldownMinutes` and
-`frequencyLimit` (`1 − sentThisHour / maxPerHour`): roughly one per hour with
-defaults, or every ~20–40 minutes with `cooldown 20 + maxPerHour 4` inside a
-1.0-fitness window until the hourly cap zeroes `frequencyLimit` (it resumes
-next hour).
+**Mechanism 2 — what resets the silence ladder.** `silenceMs` is *time since
+the session's last message of any role*. A delegate directive does not touch
+it, but two things do: in `self` mode the plugin's own send appends an agent
+message, and under hermes the host reports each finished turn — the outreach's
+own turn included — as an activity marker. So in a real deployment every
+outreach restarts the ladder, and the next one waits for the 6-hour step
+again: with defaults **two sends a day, at 18:00 and 07:00**, whatever the user
+does. Only a delegate delivery with no host marker keeps the session in the 0.9
+band, where `cooldownMinutes` and `frequencyLimit` (`1 − sentThisHour /
+maxPerHour`) pace repeat sends at about one an hour. `npm run sim` pins both
+shapes as scenarios A and B.
 
 **Mechanism 3 — user replies reset the emotional clock.** A user message
 bumps arousal and drops `socialNeed` to its reset value (0.1), so the score
@@ -306,15 +325,17 @@ matter little (the ladder dominates). The levers that actually move timing:
    in-band peak (1–6h silence): 0.2 → 0.4 raises the peak from ≈ 0.40 to
    ≈ 0.45, which together with a lower `sendThreshold` (e.g. 0.45) makes
    2–6h-silence first sends possible for the first time.
-3. **`decision.maxPerHour` / `cooldownMinutes`** — repeat-send density after
-   the first send.
+3. **`decision.maxPerHour` / `cooldownMinutes`** — repeat-send density, but
+   only where the silence ladder is not being reset (see mechanism 2).
 4. **`decision.maxPerDay`** — the hard daily ceiling; a tight budget gets
    front-loaded into high-fitness windows and the plugin goes silent once
    exhausted.
 
-For reference, one measured 48h trace (chat ends 09:00, no user replies,
-tuned config `sendThreshold 0.45 / maxPerHour 4 / maxPerDay 16 / cooldown
-20`): first send 15:05 (6.1h silence), 11 sends across the afternoon and
-evening windows on day 1, then 5 more the next morning after quiet hours
-lift — 16 total, vs 8 total under default parameters (first send 18:00, one
-per hour through the evening window).
+For reference, `npm run sim` runs the default configuration for a week after a
+Monday 09:00 conversation. With no ladder reset (scenario A) the plugin sends
+42 messages, six a day at 18:00, 19:00, 20:00, 21:00, 07:00 and 08:00. With the
+host marking each turn (scenario B) it sends 14, one at 18:00 and one at 07:00
+each day — and the week is identical whether the user ignores every message or
+answers each one within ten minutes (scenarios F and G). Nothing in this score
+notices what the user does; see [`docs/proactive-optimization-design.md`](docs/proactive-optimization-design.md)
+for the planned fix.

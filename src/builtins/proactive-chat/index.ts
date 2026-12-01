@@ -255,6 +255,7 @@ export class ProactiveChatPlugin implements Plugin {
       bundle: (sessionId, emotion, atMs) =>
         buildContextBundle(ctx.sessions, sessionId, emotion, atMs, {
           historyTailMessages: config.context.historyTailMessages,
+          timeZone: config.timezone.user,
         }),
       send: (sessionId, content) => ctx.send(sessionId, content),
       emit: (topic, payload) => {
@@ -356,6 +357,8 @@ export class ProactiveChatPlugin implements Plugin {
     // delivery (FIFO). Shares this one subscription — agent messages never reach
     // here, so the plugin's own outreach cannot mark itself engaged.
     this.#outcomesTracker?.resolveOnUserMessage(message.sessionId);
+    // What the gate reads first has just changed: its earlier verdict is stale.
+    this.#heartbeatModule?.forgetGateVerdict(message.sessionId);
   }
 
   /**

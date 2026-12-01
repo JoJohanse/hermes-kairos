@@ -45,6 +45,7 @@ import {
   writePidFile,
   type PidFileFs,
 } from './pidfile.js';
+import { OutreachMarkerLog, stampDirective } from './echo-guard.js';
 
 /** Minimal trigger surface the bridge needs from the proactive-chat plugin. */
 export interface BridgeTrigger {
@@ -127,6 +128,11 @@ export interface BridgeServerDeps {
   logger?: BridgeLogger;
   /** Injectable clock (ms since epoch). Defaults to `Date.now`. */
   now?: () => number;
+  /**
+   * Issued outreach markers, shared with the delivery handler so the echo of our
+   * own directive can be recognised on the way back in. Defaults to a fresh log.
+   */
+  markers?: OutreachMarkerLog;
 }
 
 /** HTTP server holder returned by {@link createBridgeServer}. */
@@ -141,9 +147,13 @@ export interface BridgeServer {
   close(): Promise<void>;
 }
 
-/** Callback payloads POSTed to `hermesBridge.callbackUrl`. */
+/**
+ * Callback payloads POSTed to `hermesBridge.callbackUrl`. An `inject` directive
+ * is stamped with a marker line and carries the same marker as a field, so the
+ * host can recognise the echo of the turn it triggers (see `echo-guard.ts`).
+ */
 type CallbackPayload =
-  | { kind: 'inject'; sessionId: string; directive: string; score: number }
+  | { kind: 'inject'; sessionId: string; directive: string; score: number; marker: string }
   | { kind: 'send'; sessionId: string; content: string; score: number };
 
 /** Per-request callback timeout. */
@@ -311,6 +321,8 @@ interface ResolvedBridgeDeps {
   now: () => number;
   startedAt: number;
   nonce: string | undefined;
+  /** Markers issued for outgoing directives; `/events` uses them to drop our own echo. */
+  markers: OutreachMarkerLog;
 }
 
 /** Delivery transport dependencies (callback URL + injected transport). */
@@ -319,6 +331,14 @@ export interface DeliveryTransportDeps {
   token: string;
   fetchImpl: BridgeFetch;
   logger: BridgeLogger;
+  /** Injectable clock (ms since epoch). Defaults to `Date.now`. */
+  now?: () => number;
+  /**
+   * Issued outreach markers. Share one with the bridge server (as `bootBridge`
+   * does) so an `inject` directive stamped here is recognised on its way back in.
+   * Defaults to a fresh log.
+   */
+  markers?: OutreachMarkerLog;
 }
 
 /** Outbound callback transport dependencies. */
@@ -368,6 +388,13 @@ async function handleEvents(deps: ResolvedBridgeDeps, body: string): Promise<Bri
   }
   if (typeof content !== 'string') {
     return { status: 400, body: { error: 'content must be a string' } };
+  }
+
+  if (type === 'user-message' && deps.markers.contains(sessionId, content)) {
+    // Our own directive coming back through the host's `pre_llm_call` (see
+    // `echo-guard.ts`). Acknowledge it like any other event — a non-2xx would trip
+    // the plugin's forwarding latch — but never let it into the session store.
+    return { status: 202, body: { ok: true, dropped: 'echo' } };
   }
 
   deps.runtime.sessions.getOrCreate(sessionId);
@@ -423,15 +450,25 @@ async function handleBridgeRequest(
   return { status: 404, body: { error: 'not found' } };
 }
 
-/** Narrow a delivery payload to the wire callback shape (drops extra fields). */
-function toCallbackPayload(payload: ProactiveDeliveryPayload): CallbackPayload | undefined {
+/**
+ * Narrow a delivery payload to the wire callback shape (drops extra fields). An
+ * `inject` directive leaves stamped with a fresh marker, which the callback
+ * carries as a field too: the host runs the directive as a user turn, and the
+ * marker is what lets both lanes recognise that turn's echo.
+ */
+function toCallbackPayload(
+  payload: ProactiveDeliveryPayload,
+  markers: OutreachMarkerLog,
+): CallbackPayload | undefined {
   if (payload.kind === 'inject') {
     if (typeof payload.directive !== 'string' || payload.directive === '') return undefined;
+    const marker = markers.issue(payload.sessionId);
     return {
       kind: 'inject',
       sessionId: payload.sessionId,
-      directive: payload.directive,
+      directive: stampDirective(payload.directive, marker),
       score: payload.score,
+      marker,
     };
   }
   if (typeof payload.content !== 'string') return undefined;
@@ -495,22 +532,32 @@ function attachCallbacks(deps: ResolvedBridgeDeps): () => void {
   const unsubDelegate = deps.runtime.eventBus.on('proactive:delegate', (payload) => {
     const event = payload as Partial<ProactiveDelegateEvent>;
     if (typeof event.sessionId !== 'string' || typeof event.directive !== 'string') return;
-    void postCallback(deps, {
-      kind: 'inject',
-      sessionId: event.sessionId,
-      directive: event.directive,
-      score: typeof event.score === 'number' ? event.score : 0,
-    });
+    const callback = toCallbackPayload(
+      {
+        kind: 'inject',
+        sessionId: event.sessionId,
+        directive: event.directive,
+        score: typeof event.score === 'number' ? event.score : 0,
+        breakdown: event.breakdown,
+      },
+      deps.markers,
+    );
+    if (callback) void postCallback(deps, callback);
   });
   const unsubThought = deps.runtime.eventBus.on('proactive:thought', (payload) => {
     const event = payload as Partial<ProactiveThoughtEvent>;
     if (typeof event.sessionId !== 'string' || typeof event.content !== 'string') return;
-    void postCallback(deps, {
-      kind: 'send',
-      sessionId: event.sessionId,
-      content: event.content,
-      score: typeof event.score === 'number' ? event.score : 0,
-    });
+    const callback = toCallbackPayload(
+      {
+        kind: 'send',
+        sessionId: event.sessionId,
+        content: event.content,
+        score: typeof event.score === 'number' ? event.score : 0,
+        breakdown: event.breakdown,
+      },
+      deps.markers,
+    );
+    if (callback) void postCallback(deps, callback);
   });
   return () => {
     unsubDelegate();
@@ -581,6 +628,7 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServer {
     now,
     startedAt: now(),
     nonce: deps.nonce,
+    markers: deps.markers ?? new OutreachMarkerLog({ now }),
   };
 
   const detach = deps.attachCallbacks === false ? () => {} : attachCallbacks(resolved);
@@ -670,8 +718,9 @@ export function createBridgeServer(deps: BridgeServerDeps): BridgeServer {
  * transport is injected, so tests and other hosts can supply their own.
  */
 export function createDeliveryHandler(deps: DeliveryTransportDeps): ProactiveDeliveryHandler {
+  const markers = deps.markers ?? new OutreachMarkerLog({ now: deps.now });
   return async (payload) => {
-    const callback = toCallbackPayload(payload);
+    const callback = toCallbackPayload(payload, markers);
     if (!callback) {
       throw new Error(`unsupported delivery payload for kind ${payload.kind}`);
     }
@@ -785,6 +834,9 @@ export async function bootBridge(options: BridgeBootOptions = {}): Promise<Bridg
     llm,
   });
 
+  // One marker log serves both ends of the echo guard: the delivery handler
+  // issues, the inbound route checks.
+  const markers = new OutreachMarkerLog();
   const plugin = new ProactiveChatPlugin({
     onWarn,
     deliveryHandler: createDeliveryHandler({
@@ -792,6 +844,7 @@ export async function bootBridge(options: BridgeBootOptions = {}): Promise<Bridg
       token: bridge.token,
       fetchImpl: options.fetchImpl ?? defaultBridgeFetch,
       logger,
+      markers,
     }),
     ...(options.jev === undefined ? {} : { jev: options.jev }),
   });
@@ -804,6 +857,7 @@ export async function bootBridge(options: BridgeBootOptions = {}): Promise<Bridg
     plugin,
     config: bridge,
     nonce,
+    markers,
     attachCallbacks: false,
   });
 

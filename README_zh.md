@@ -17,6 +17,7 @@
 - [运行](#运行)
 - [测试](#测试)
 - [校准报告](#校准报告)
+- [基线仿真](#基线仿真)
 - [在 hermes-agent 中安装本插件](#在-hermes-agent-中安装本插件)
   - [投递模式](#投递模式)
   - [前置要求](#前置要求)
@@ -88,6 +89,15 @@ npm test         # vitest run（测试与源码同目录，*.test.ts）
 npm run report                    # 读取 .hermes-data/，写出 .hermes-data/reports/calibration-*.{json,md}
 npm run report -- --data-dir DIR  # 指定数据目录
 ```
+
+## 基线仿真
+
+```bash
+npm run sim                   # 用真实的心跳代码跑九个脚本化的星期；数字漂移则退出码为 1
+npm run sim -- --scenario G1  # 只跑一个场景
+```
+
+每个场景都带着它当初写定时产生的数字——一周发几条、首发落在何时、gate 被问了几次——决策代码的改动一旦改变了这些数字，会先在这里失败。时钟固定在 UTC，所以这些数字在任何时区的机器上都一样。场景的说明见[发送时机是怎么算出来的](#发送时机是怎么算出来的)。
 
 ---
 
@@ -199,6 +209,7 @@ npm run report -- --data-dir DIR  # 指定数据目录
 > sidecar 默认只绑定 `127.0.0.1`；token 默认自动生成，显式设 `token: "none"` 才会关闭鉴权（**不推荐**）。
 
 - 插件自身状态（情绪 / HOLD 队列 / 冷却计数）持久化在 `storage.dataDir`（默认 `.hermes-data/`），重启自动恢复。
+- **sidecar 与插件要一起更新**（先 `npm run build`，再重新复制 `hermes-plugin/kairos`）。在 `turn` 模式下，hermes 会把每条 directive 当作一个用户回合来执行，并通过 `pre_llm_call` 把这个回合回传；directive 带有一行标记（`[kairos-proactive:…]`），插件和 sidecar 都会丢弃这条回声，所以一次主动外联不会被当作用户回复。只有两边都是新版本时防护才生效（契约版本 2）。
 - 完整参考（路由细节、verbatim 模式、故障排查表）：[`hermes-plugin/kairos/README.md`](hermes-plugin/kairos/README.md)
 
 ---
@@ -234,6 +245,11 @@ npm run report -- --data-dir DIR  # 指定数据目录
 [`src/builtins/proactive-chat/README.md`](src/builtins/proactive-chat/README.md)。
 
 设置 `JEV_API_KEY`（或 `CMD_API_KEY`）并将 `plugins.proactiveChat.decision.gate.mode` 设为 `"jev"` 即可启用 Jev 门控；详见插件 README。
+
+有两个设置对所有模式都生效：
+
+- `decision.gate.minIntervalMinutes`（默认 `15`）——会话状态不变时，一次 gate 裁决被沿用多久。用户一说话或发出一次外联，gate 就会立即重新询问；状态变化后隔一个间隔再问；什么都没变则一小时后再问。设为 `0` 则每个可询问的 tick 都问。按默认值，沉默的一周约花 16 次 gate 调用，而不是每个心跳一次。
+- `timezone.user`（默认：服务器自己的时钟）——读取安静时段和时窗所用的 IANA 时区，例如 `Asia/Shanghai`。只要服务器和用户不在同一个时区，就应该设置。
 
 > 注意：你最后一条用户消息中最多 200 个字符会发送给门控提供方（Jev，或在 `llm` 模式下为你配置的 LLM），并保存在 `jev-audit.jsonl` 中用于校准 —— 如需抹除用户文本，请清理该文件。
 >
@@ -271,12 +287,15 @@ frequencyLimit = max(0.1, 1 - sentThisHour / maxPerHour)
 (落在下一个 1.0 时段,如 18:15);下午 16 点后聊完 → 静默延续到次日早晨
 (07:00 首发)。
 
-**关键机制 2 —— 重复发送不受阶梯重置。** `silenceMs` 的计时轴是"会话最后
-一条消息(任意角色)"——插件自己发的消息**不会**重置它。首发之后会话已在
-0.9 阶梯档,后续发送只由 `cooldownMinutes` 和 `frequencyLimit`
-(`1 − sentThisHour / maxPerHour`)调节:默认参数下约每小时 1 条;调成
-`cooldown 20 + maxPerHour 4` 后,高峰时段约 20–40 分钟一条,直到小时上限
-把 `frequencyLimit` 压到 0,下一个整小时恢复。
+**关键机制 2 —— 什么会重置静默阶梯。** `silenceMs` 是"会话最后一条消息
+（任意角色）至今的时间"。delegate 的 directive 本身不会碰它，但有两样东西会：
+`self` 模式下插件自己的发送会追加一条 agent 消息；在 hermes 下，宿主会把每个
+结束的回合（包括外联自己触发的那个回合）报告为一次活动。所以在真实部署中，
+每次外联都会让阶梯重新开始，下一次要再等 6 小时那一级：按默认参数，**每天
+两条，18:00 和 07:00 各一条**，不管用户做不做反应。只有在"delegate 投递且宿主
+不报告活动"的情况下，会话才会停留在 0.9 档，由 `cooldownMinutes` 和
+`frequencyLimit`（`1 − sentThisHour / maxPerHour`）把重复发送控制在约每小时一条。
+`npm run sim` 用场景 A 和 B 把这两种形态都固定了下来。
 
 **关键机制 3 —— 用户回复重置情绪时钟。** 用户一条消息会把 arousal 抬升、
 `socialNeed` 重置到 0.1,分数瞬间跌回接近零、再花数小时爬升。所以会话
@@ -290,11 +309,14 @@ frequencyLimit = max(0.1, 1 - sentThisHour / maxPerHour)
 2. **`emotion.socialNeedGrowthPerHour`** —— 唯一能抬高 1–6h 静默区峰值的
    旋钮:从 0.2 提到 0.4,峰值从 ≈0.40 升到 ≈0.45,配合更低的
    `sendThreshold`(如 0.45)即可让 2–6 小时静默内的首次主动消息成为可能。
-3. **`decision.maxPerHour` / `cooldownMinutes`** —— 控制首发之后的连发密度。
-4. **`decision.maxPerDay`** —— 每日硬上限;预算吃紧时插件会把额度集中在
-   高分时段,耗尽后当天静默。
+3. **`decision.maxPerHour` / `cooldownMinutes`** —— 控制连发密度，但只在静默
+   阶梯没有被重置的情况下起作用（见机制 2）。
+4. **`decision.maxPerDay`** —— 每日硬上限；预算吃紧时插件会把额度集中在
+   高分时段，耗尽后当天静默。
 
-实测参考(48 小时,09:00 聊完、用户不回复,调优配置
-`sendThreshold 0.45 / maxPerHour 4 / maxPerDay 16 / cooldown 20`):首发
-15:05(沉默 6.1h),当天下午+晚间共 11 条,次日早晨安静时段结束后再 5 条,
-合计 16 条;同场景默认参数合计 8 条(首发 18:00,晚间每小时 1 条)。
+作为参考，`npm run sim` 从周一 09:00 的一次对话起，用默认配置跑一周。阶梯
+不重置时（场景 A）插件发 42 条，每天 6 条，落在 18:00、19:00、20:00、21:00、
+07:00 和 08:00。宿主报告每个回合时（场景 B）发 14 条，每天 18:00 和 07:00 各
+一条——而且无论用户是全部忽略，还是每条都在十分钟内回复（场景 F 和 G），这一周
+都一模一样。这个分数感知不到用户做了什么；修复方案见
+[`docs/proactive-optimization-design.md`](docs/proactive-optimization-design.md)。

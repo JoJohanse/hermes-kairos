@@ -895,6 +895,187 @@ def test_on_unload_stops_sidecar_and_callback():
     assert result["server"].running is False
 
 
+# ---------------------------------------------------------------------------
+# self-echo guard: the directive we inject comes back through pre_llm_call
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _clean_injection_registry():
+    """The registry is module state; no test may inherit another's injections."""
+    bridge.clear_injections()
+    yield
+    bridge.clear_injections()
+
+
+DIRECTIVE = "[kairos-proactive:aa11]\nReach out to the user now"
+
+
+def test_callback_inject_remembers_the_carried_marker():
+    server, calls = _make_server()
+    try:
+        status, _ = post(server.port, {
+            "kind": "inject", "sessionId": "sess-9", "directive": DIRECTIVE, "marker": "aa11",
+        })
+    finally:
+        server.stop()
+    assert status == 200
+    assert calls["inject"] == [(DIRECTIVE, "sess-9")]
+    assert bridge.is_echo("sess-9", DIRECTIVE) is True
+
+
+def test_callback_inject_without_a_marker_tracks_nothing():
+    server, _calls = _make_server()
+    try:
+        post(server.port, {"kind": "inject", "sessionId": "sess-9", "directive": "reach out now"})
+    finally:
+        server.stop()
+    assert bridge.is_echo("sess-9", "reach out now") is False
+
+
+def test_callback_inject_that_fails_is_not_remembered():
+    server = bridge.CallbackServer(
+        port=0, on_inject=lambda content, session: False,
+        on_send=lambda content, session: True, log=lambda _m: None,
+    )
+    server.start()
+    try:
+        _status, body = post(server.port, {
+            "kind": "inject", "sessionId": "sess-9", "directive": DIRECTIVE, "marker": "aa11",
+        })
+    finally:
+        server.stop()
+    assert body["injected"] is False
+    assert bridge.is_echo("sess-9", DIRECTIVE) is False
+
+
+def test_is_echo_is_scoped_to_the_session_the_marker_and_the_window():
+    bridge.remember_injection("sess-1", "aa11", now=1000.0)
+
+    assert bridge.is_echo("sess-1", DIRECTIVE, now=1000.0 + bridge.ECHO_WINDOW_SEC) is True
+    # Just outside the window the same text is the user's again.
+    assert bridge.is_echo("sess-1", DIRECTIVE, now=1000.0 + bridge.ECHO_WINDOW_SEC + 1) is False
+    # Another session may legitimately quote our directive.
+    assert bridge.is_echo("sess-2", DIRECTIVE, now=1005.0) is False
+    # Our own words without the marker are not an echo (and never match on wording alone).
+    assert bridge.is_echo("sess-1", "Reach out to the user now", now=1005.0) is False
+    assert bridge.is_echo("sess-1", "", now=1005.0) is False
+    assert bridge.is_echo("", DIRECTIVE, now=1005.0) is False
+
+
+def test_is_echo_keeps_every_live_marker_of_a_session():
+    # A turn the host queued while the agent was busy can echo an earlier outreach
+    # after a later one was already injected.
+    bridge.remember_injection("sess-1", "aa11", now=1000.0)
+    bridge.remember_injection("sess-1", "bb22", now=1010.0)
+
+    assert bridge.is_echo("sess-1", "[kairos-proactive:aa11]\none", now=1015.0) is True
+    assert bridge.is_echo("sess-1", "[kairos-proactive:bb22]\ntwo", now=1015.0) is True
+
+
+def test_forget_injection_drops_only_that_marker():
+    bridge.remember_injection("sess-1", "aa11", now=1000.0)
+    bridge.remember_injection("sess-1", "bb22", now=1001.0)
+
+    bridge.forget_injection("sess-1", "aa11")
+    assert bridge.is_echo("sess-1", "aa11", now=1002.0) is False
+    assert bridge.is_echo("sess-1", "bb22", now=1002.0) is True
+
+    bridge.forget_injection("sess-1", "bb22")
+    assert bridge.is_echo("sess-1", "bb22", now=1002.0) is False
+
+
+def test_injection_registry_is_bounded():
+    for index in range(bridge.MAX_TRACKED_INJECTIONS + 5):
+        bridge.remember_injection(f"sess-{index}", "m", now=1000.0)
+    assert bridge.is_echo("sess-0", "m", now=1001.0) is False  # oldest session evicted
+    newest_session = f"sess-{bridge.MAX_TRACKED_INJECTIONS + 4}"
+    assert bridge.is_echo(newest_session, "m", now=1001.0) is True
+
+    last = bridge.MAX_INJECTIONS_PER_SESSION + 2
+    for index in range(last + 1):
+        bridge.remember_injection("busy", f"m{index}", now=1000.0)
+    assert bridge.is_echo("busy", "m0", now=1001.0) is False  # oldest entries evicted
+    assert bridge.is_echo("busy", f"m{last}", now=1001.0) is True
+
+
+def test_hook_forwarder_drops_the_echo_of_our_own_directive():
+    forwarded, logs = [], []
+    clock = [1005.0]
+    bridge.remember_injection("s1", "aa11", now=1000.0)
+    forwarder = bridge.HookForwarder(forwarded.append, log=logs.append, now=lambda: clock[0])
+
+    assert forwarder.pre_llm_call(session_key="s1", user_message=DIRECTIVE) is None
+    assert forwarded == []
+    assert any("echo" in line and "s1" in line for line in logs)
+
+    # The user's real next message is forwarded untouched.
+    assert forwarder.pre_llm_call(session_key="s1", user_message="still here!")["content"] == "still here!"
+    # So is our own directive once the window has passed: the guard is bounded.
+    clock[0] = 1000.0 + bridge.ECHO_WINDOW_SEC + 1
+    assert forwarder.pre_llm_call(session_key="s1", user_message=DIRECTIVE)["type"] == "user-message"
+
+
+def test_hook_forwarder_drops_an_echo_found_in_the_history():
+    # A turn without user text of its own falls back to the last user entry in the
+    # history; when that entry is our injected directive it is still the echo.
+    bridge.remember_injection("s1", "aa11", now=1000.0)
+    forwarded = []
+    forwarder = bridge.HookForwarder(forwarded.append, log=lambda _m: None, now=lambda: 1001.0)
+    history = {"session_key": "s1", "conversation_history": [
+        {"role": "user", "content": DIRECTIVE},
+        {"role": "assistant", "content": "hey!"},
+    ]}
+
+    assert forwarder.pre_llm_call(**history) is None
+    assert forwarded == []
+
+
+def test_hook_forwarder_survives_a_broken_echo_check():
+    def boom(_session_id, _text, _now):
+        raise RuntimeError("registry unavailable")
+
+    forwarded = []
+    forwarder = bridge.HookForwarder(forwarded.append, log=lambda _m: None, is_echo=boom)
+    assert forwarder.pre_llm_call(session_key="s1", user_message="hi")["content"] == "hi"
+    assert len(forwarded) == 1
+
+
+def test_register_hook_drops_the_echo_of_an_injected_directive():
+    ctx, result, _procs, opener = _register_with_fakes()
+    token = result["settings"].token
+    try:
+        _status, body = post(result["server"].port, {
+            "kind": "inject", "sessionId": "sess-7", "directive": DIRECTIVE, "marker": "aa11",
+        }, token=token)
+        assert body["injected"] is True
+        assert ctx.injected == [{"content": DIRECTIVE, "role": "user", "session_key": None}]
+
+        # The turn that injection triggers comes straight back through the hooks.
+        assert ctx.hooks["pre_llm_call"](session_key="sess-7", user_message=DIRECTIVE) is None
+        # The turn-end marker and the user's real next message still go through.
+        assert ctx.hooks["on_session_end"](session_key="sess-7")["type"] == "agent-message"
+        assert ctx.hooks["pre_llm_call"](session_key="sess-7", user_message="still here!")
+    finally:
+        result["teardown"]()
+
+    forwarded = [json.loads(request.data.decode("utf-8")) for request in opener.requests]
+    assert [(event["type"], event["content"]) for event in forwarded] == [
+        ("agent-message", ""),
+        ("user-message", "still here!"),
+    ]
+
+
+def test_unload_forgets_tracked_injections():
+    bridge.remember_injection("sess-1", "aa11")
+    _ctx, result, _procs, _opener = _register_with_fakes()
+    assert bridge.is_echo("sess-1", DIRECTIVE) is True
+
+    result["teardown"]()
+
+    assert bridge.is_echo("sess-1", DIRECTIVE) is False
+
+
 def test_pre_gateway_dispatch_records_session_route():
     bridge.clear_session_routes()
     entry = SimpleNamespace(session_id="sid-1")

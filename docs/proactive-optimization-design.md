@@ -1,0 +1,921 @@
+# proactive-chat 优化设计：信号生成 · 意图分类 · 发送时机
+
+| 项 | 内容 |
+|---|---|
+| 状态 | 阶段 0 已实现（2026-12-01，尚未提交）；四项关键决策已确认（§2），D4 的自回声验证已完成并复现（§8.1）。阶段 1–4 仍为提案 |
+| 日期 | 2026-11-30。§8.1 的验证记录写于 2026-12-01，实验于 2026-11-30 进行 |
+| 基线 | `afc969b` |
+| 范围 | `src/builtins/proactive-chat/`、`src/hermes-bridge/`、`hermes-plugin/kairos/`，以及内核的两处加法改动（§6.7） |
+| 外部依据 | hermes-agent 主分支源码与 0.21.3 本地检出（2026-11-30 读取）；同类项目与论文见附录 B |
+
+术语沿用 `CONTEXT.md`（Heartbeat、Guardrail veto、Decision、HOLD band、Send log、Snapshot 等）；本文新增的术语见附录 C。
+
+---
+
+## 1. 背景与目标
+
+proactive-chat 插件决定 agent 何时主动开口。它的工程骨架是可靠的：guardrail 否决时零 LLM 调用、每 tick 至多一次裁决、gate 失败 fail-open、决策可审计、状态可持久化。问题在于决策所依赖的三样东西仍停留在 v1：
+
+- **信号**：驱动"想不想说话"的情绪状态只随时间变化，与对话内容无关。
+- **意图**：只回答"要不要说"，不回答"为什么说、说什么"。
+- **时机**：阶梯函数加硬阈值，且对用户是否回应没有任何反馈。
+
+### 1.1 目标
+
+1. **信号**：内容感知的成本从"每 tick"降到"每段对话一次"；每次外联都有可追溯的依据。
+2. **意图**：外联有明确的类型、时效和优先级。
+3. **时机**：对用户反馈闭环（退避、静音、自适应），不再落在机械的固定时刻。
+4. **约束**：不破坏现有不变量与测试 oracle；`score` 策略保持可选，决策行为不变。
+
+### 1.2 非目标
+
+- 不改变内核的零依赖与插件架构，不引入运行时依赖。
+- 不做 UI。
+- 不支持面向全新会话的冷启动外联（`allowNewSessions` 仍不支持）。
+- 不承诺 hermes 侧的硬否决（让 agent 撤回一条已触发的主动消息），见 §10。
+- 不在 sidecar 重启后主动联系"休眠会话"，见 §10。
+
+---
+
+## 2. 决策记录
+
+| # | 问题 | 决定 | 含义 |
+|---|---|---|---|
+| D1 | 首次外联的默认沉默时长 | **随互惠自适应** | 沉默阈值由用户对外联的回应决定：回应越快阈值越短，回应最快的用户收敛到约 6h；被忽略则翻倍，连续 2 次未回应即静音。冷启动基准 24h。见 §6.4 |
+| D2 | 候选与开环是否落盘 | **写入 `proactive-chat.json`** | 快照升级到 v2。接受摘要文本落盘的隐私代价，以长度上限和过期裁剪最小化。见 §6.5 |
+| D3 | hermes 的回复文本是否进入 sidecar | **进入** | 新增 `turn-end` 事件，经 `post_llm_call` hook 携带回复文本，摘要因此能看到双边对话。见 §6.1 |
+| D4 | 自回声 | **先在真实环境验证** | 2026-11-30 已在 hermes 0.21.3 的 CLI 注入路径上复现，防护进入阶段 0。历史数据是否被污染，仍要在真实部署的数据上判定。见 §8.1 |
+
+---
+
+## 3. 现状与证据
+
+### 3.1 基线仿真
+
+用项目真实的 `Heartbeat`、`decide()`、`evolveEmotion()`、`DelayedQueue`、`SendLog` 代码和注入时钟驱动 7 天。条件：默认配置，`TZ=Asia/Shanghai`，用户周一 09:00 最后发言。"回声"指每次外联后 `lastActivityAt` 被刷新。
+
+| 场景 | 7 天发送 | 节奏 |
+|---|---|---|
+| A. 纯 delegate，无回声（README「机制 2」描述的行为） | **42** | 每天 18、19、20、21、07、08 点整 |
+| B. delegate 加回声 | **14** | 每天 18:00、07:00 整 |
+| C. self 模式（`ctx.send` 刷新时钟） | **14** | 同 B |
+| F. 同 B，但用户每次都在 10 分钟内回复 | **14** | 与 B 逐分钟相同 |
+| G. 同 B，用户忽略 4 次后才回复 | **14** | 与 B 相同 |
+| G1. gate 开启（恒答 `defer`），60s 心跳 | 0 | gate 调用 **947 次/天/会话** |
+| G3. 同 G1，1.5s 心跳（仓库 `hermes.config.json`） | 0 | gate 调用 **37,867 次/天** |
+
+三点结论：
+
+- 同一份配置因传输路径不同，发送量相差 3 倍。
+- 用户回不回复，对发送节奏没有任何影响。
+- gate 没有记忆：只要分数不低于 `holdThreshold` 且未被否决，每个 tick 都重问。
+
+局限：本机没有线上数据目录（`~/.hermes/kairos-data` 不存在）。场景 B 的回声假设来自 `hermes-plugin/kairos/bridge.py` 对 `on_session_end` 的注释，这条路径（空内容的活动标记刷新时钟）没有单独做动态验证。directive 回灌（S0）则已用真实的 hermes 代码复现，见 §8.1。方法见附录 A。
+
+### 3.2 问题清单
+
+| 编号 | 方面 | 问题 | 证据 |
+|---|---|---|---|
+| S0 | 信号 | **自回声**：`turn` 模式下插件自己的 directive 被当作"用户消息"回灌。阶段 0 已修复（§6.1.3） | 见下方说明 |
+| S1 | 信号 | 线上只有两种事件：`user-message` 和空内容 `agent-message` | `src/hermes-bridge/contract.json` 的 `eventPayloads` |
+| S2 | 信号 | 情绪只是时钟，评分对内容零感知 | `emotion.ts:92`、`emotion.ts:131`；所有会话共享同一初始状态 |
+| S3 | 信号 | 唯一的内容通路（LLM 情绪评估）默认关闭，且按 tick 计费 | `config.ts:79`、`heartbeat.ts:188` |
+| S4 | 信号 | gate 无记忆；审计日志只保留 200 行 | 仿真 G1、G3；`jev-audit.ts:22` |
+| S5 | 信号 | 结果流不回流：只在 init 时重放，从不影响决策 | `index.ts:321` |
+| S6 | 信号 | 沉默时钟一词三义：用户缺席、agent 回合结束、外联疲劳共用 `session.lastActivityAt` | `heartbeat.ts:173`、`src/core/runtime.ts:119`、`main.ts:374` |
+| S7 | 信号 | 安静时段与时窗按服务器本地时区计算 | `decision.ts:50` |
+| I1 | 意图 | 没有意图模型 | `decision.ts:157`、`heartbeat.ts:691` |
+| I2 | 意图 | 一次裁决混了三个判断：有值得说的吗、用户方便吗、值得打断吗 | `heartbeat.ts:683` |
+| I3 | 意图 | delegate 指令没有信息量：固定一句话加原始情绪数字 | `delegate.ts:25` |
+| I4 | 意图 | LLM 否决在主路径上不存在：`SKIP` 只在 self 模式生效 | `heartbeat.ts:524` |
+| I5 | 意图 | 结果标签太粗：`engaged` 等于 24h 内用户说了任意一句话；`negative` 永不检测 | `outcomes.ts:235` |
+| T1 | 时机 | 阶梯、乘积、硬阈值，窗口边缘聚集，无个体差异 | `decision.ts:19`、`:81`、`:131` |
+| T2 | 时机 | 对结果零反馈：没有退避，没有静音 | 仿真 F 与 B 相同 |
+| T3 | 时机 | 配置旋钮失真：`maxPerHour ≥ 2` 在默认阈值下不可达，`maxPerDay: 8` 实际最多 6，`DelayedQueue.maxSize: 10` 实际最多为 1 | `decision.ts:135`、`heartbeat.ts:277` |
+| T4 | 时机 | 没有"等待"这个动作：`defer` 只是本 tick 不发，下一 tick 原样重来 | `heartbeat.ts:738` |
+
+**S0 的代码路径**（已在 hermes 0.21.3 的 CLI 注入路径上动态复现，见 §8.1；gateway 路径与主分支 v0.23.5 仍只有代码阅读的结论。下面的第 3、4 步描述的是修复前的行为）：
+
+1. kairos 以 `role="user"` 调用 `ctx.inject_message` 注入 directive（`bridge.py:1426`）。
+2. hermes 把它当作一条普通的入站消息跑一个回合；回合序言无条件触发 `pre_llm_call`，payload 的 `user_message` 就是这条 directive。payload 里没有任何字段标识它来自插件（`agent/turn_context.py` 的 `_collect_pre_llm_call_context`）；`hermes_plugin_injection` 标记只用于 gateway 的排队合并。
+3. kairos 的 `build_event` 只要有用户文本就转发 `user-message`（`bridge.py:1258`），没有任何过滤。
+4. sidecar 照单追加（`main.ts:381`）。后果：`socialNeed` 被重置为 0.1、`arousal` 加 0.3（`index.ts:347`）；刚发出的外联被 `resolveOnUserMessage` 判为 `engaged`（`index.ts:358`，与 `recordDelivered` 存在竞态，通常回声后到）；它成为 gate 看到的"用户最后一句话"（`heartbeat.ts:440`）。
+
+---
+
+## 4. 设计原则
+
+1. **先有理由，再有冲动。** 每次外联都必须有证据支撑，而不是因为"时间到了"。不确定时保持沉默。依据：enso-os PAC（"沉默是安全默认"）、ProEvent（模型"频繁过度行动"）。
+2. **三问分离。** "值得说吗"、"现在合适吗"、"现在还是等等"由三个独立的部件回答，各自可测试、可审计。
+3. **离线想，在线轻决策。** 重的内容理解在对话结束时做一次；tick 上只跑纯算术，LLM 至多一次。依据：PROACTIVITY-GYM（用户更偏好"睡眠期"协助）、hermes-active（只想不说的 `memory` 档）。
+4. **等待是一等动作。** 时机问题要显式比较"现在"与"近未来"，而不是只判断"现在行不行"。依据：PITCH（模型实时决策时"几乎没人考虑等待"，约半数介入过早）。
+5. **闭环与克制。** 被忽略就退避，连续未回应就静音；回应用户才获得更勤的联系。依据：HeartBeat 2.0、enso-os PAC、hermes #9645。
+6. **上限只能收紧。** 自适应层只能在 `maxPerHour`、`maxPerDay`、`quietHours` 划定的范围内向下调节。依据：HeartBeat 2.0 的 narrowing-only 规则。
+7. **渐进上线。** 新策略以模式开关引入，旧策略行为不变；先影子对比，再切默认。这是本项目引入 gate 模式时的既有做法。
+
+---
+
+## 5. 总体架构
+
+```
+hermes hooks                                 sidecar（KAIROS runtime）
+──────────                                   ─────────────────────────────────────────────
+pre_llm_call ─► [回声防护] ─► user-message ─► transcript（user）──┐
+post_llm_call ──────────────► turn-end ─────► transcript（agent）─┤
+                                                                 ▼
+              ┌──────────────── 心跳（每会话） ───────────────────┴─────────────────┐
+              │ 摘要：每段对话至多 1 次 LLM，在 tick 之外 ──► 开环、候选、反应标签     │
+              │ guardrails：三时钟、硬约束；否决 ⇒ 零 LLM                          │
+              │ 策略 score（原样）／utility：候选选择 → 效用与前瞻 → gate（带记忆）  │
+              │ 交付：指令简报（delegate）或 thought（self）                        │
+              └──────────────────────────────┬───────────────────────────────────────┘
+                                               ▼
+              结果流 delivered／resolved／annotated ──► 互惠状态、意图先验（反馈）
+```
+
+| 问题 | 现状 | 目标 | 成本 |
+|---|---|---|---|
+| 值得说吗 | 分数过阈值即可 | 对话收束摘要产出候选，带类型、证据、时效 | 每段对话 1 次 LLM |
+| 现在合适吗 | 阶梯乘积 | 时刻质量：时窗 × 节律 × 活跃度 × 发送余量 | 零 LLM |
+| 现在还是等等 | gate 每 tick 重问 | 近未来的效用前瞻；gate 只审具体候选，且有记忆 | ≤1 次/tick，带冷却 |
+
+### 5.1 模块清单
+
+| 模块 | 状态 | 阶段 | 职责 |
+|---|---|---|---|
+| `reciprocity.ts` | 新 | 1 | 纯函数：互惠状态的更新、沉默阈值、退避、静音 |
+| `policy-utility.ts` | 新 | 1 | 纯函数：效用、前瞻、可发性判定 |
+| `intent.ts` | 新 | 2 | 意图枚举与策略表（阈值、配额、时效） |
+| `digest.ts` | 新 | 2 | 摘要请求的构造、解析与校验 |
+| `candidates.ts` | 新 | 2 | 候选与开环的生命周期、确定性选择 |
+| `rhythm.ts` | 新 | 3 | 节律直方图 |
+| `heartbeat.ts` | 改 | 0、1、2 | gate 记忆与用户时区（阶段 0）；策略分支、三时钟、候选裁决 |
+| `decision.ts` | 改 | 0、1 | 带时区的时钟函数（阶段 0）；为 `utility` 提供独立的时钟输入，`score` 路径不动 |
+| `gate-memo.ts` | 新 | 0 | 纯函数：状态指纹、最小间隔、沿用上次裁决 |
+| `delegate.ts` | 改 | 2 | 结构化指令简报。标记行不在这里：由 bridge 在交付出口加盖 |
+| `src/hermes-bridge/echo-guard.ts` | 新 | 0 | 外联标记表：签发、按会话匹配、过期 |
+| `src/scripts/sim.ts` | 新 | 0 | 基线仿真与 `npm run sim` |
+| `index.ts` | 改 | 0、1、2 | 用户消息时作废 gate 裁决、按时区构造上下文（阶段 0）；摘要编排、agent 消息耦合、快照 v2 |
+| `config.ts`、`types.ts` | 改 | 0–3 | 新字段与新类型 |
+| `src/hermes-bridge/main.ts`、`contract.json` | 改 | 0、1 | 标记与回声防护（阶段 0，契约 `version: 2`）；`turn-end`（阶段 1，契约 `version: 3`） |
+| `hermes-plugin/kairos/bridge.py`、`tests/contract.json`、`plugin.yaml` | 改 | 0、1 | 回声防护（阶段 0）；`post_llm_call`（阶段 1） |
+
+纯模块（`reciprocity`、`policy-utility`、`intent`、`candidates`、`rhythm`、`digest` 的解析部分）不导入运行时单例，时钟与 I/O 全部在边界注入，与现有 `decision`、`emotion`、`delayed-queue` 的约定一致。
+
+---
+
+## 6. 详细设计
+
+### 6.1 事件契约与自回声防护
+
+#### 6.1.1 线上事件
+
+`contract.json` 升到 `version: 3`（阶段 0 加入 `marker` 时已经是 `version: 2`），两条 lane 的副本保持字节一致。
+
+```jsonc
+"eventPayloads": {
+  "user-message": { /* 不变：type, sessionId, content, ts? */ },
+  "turn-end": {
+    "type": "turn-end",
+    "required": ["type", "sessionId"],
+    "optional": ["turnId", "origin", "assistantResponse", "userMessage", "ts"],
+    "fieldTypes": {
+      "turnId": "string", "origin": "string",
+      "assistantResponse": "string", "userMessage": "string", "ts": "number"
+    },
+    "originValues": ["reply", "outreach", "unknown"],
+    "maxTextChars": 4000
+  },
+  "agent-message": { /* 弃用，仅为版本错配保留 */ }
+}
+```
+
+Python lane 的映射：
+
+| hermes hook | 转发 | 说明 |
+|---|---|---|
+| `pre_llm_call` | `user-message` | 不变，但先过回声防护（§6.1.3） |
+| `post_llm_call` | `turn-end` | 新增注册。`origin` 为 `outreach`（该 `turn_id` 已被标记为外联回合）或 `reply`。`assistantResponse`、`userMessage` 各截断到 4000 字符。payload 带 `side_question_token`（旁路提问）时不转发。按 `turn_id` 去重 |
+| `on_session_end` | 仅在 `post_llm_call` 注册失败时发无内容的 `turn-end`（`origin: unknown`） | 旧版本 hermes 的降级路径 |
+
+`post_llm_call` 在回合收尾时触发，payload 同时带 `user_message`、`assistant_response`、`conversation_history` 和 `turn_id`（`agent/turn_finalizer.py`）。`on_session_end` 的 payload 不含回复文本，所以不能用它承载 D3。
+
+**为什么 hermes 的回复文本进入 sidecar 是安全的**：sidecar 只绑定 `127.0.0.1` 且有 token 鉴权；回复文本只在内存 transcript 中使用，不原样落盘（落盘的只有摘要，见 §6.5）。
+
+#### 6.1.2 sidecar 对 `turn-end` 的处理
+
+`turn-end` 一律经 `runtime.send` 追加一条 agent 消息，并带上溯源元数据：
+
+```ts
+// src/core/types.ts（加法）
+export interface Message {
+  // …现有字段
+  metadata?: { origin?: 'reply' | 'outreach' | 'unknown'; turnId?: string };
+}
+```
+
+- `origin: reply`：文本是 hermes 的回复。
+- `origin: outreach`：文本是 hermes 写下的主动消息本身。
+- `origin: unknown` 或旧的 `agent-message`：文本为空，等价于今天的活动标记。
+
+这样做的理由：`score` 策略仍然读 `session.lastActivityAt`，所有 `turn-end` 都刷新它，旧策略的行为因此保持不变；`utility` 策略按 `metadata.origin` 区分三种时钟（§6.2）。顺带的收益是 `context.ts` 的 `recentProactive` 去重第一次有了真实文本可用。
+
+#### 6.1.3 自回声防护
+
+三层，每层都能独立成立。**已于阶段 0 实现**；下面的描述与实现一致。
+
+**第一层：显式标记。** 每条离开 sidecar 的 `inject` directive 以一行标记开头，回调 payload 同时携带该标记（契约 `speakPayloads.inject` 的可选字段 `marker`，`version: 2`）。
+
+```
+[kairos-proactive:7f3a9c2b]
+Reach out to the user now with a natural check-in referencing recent context; do not mention this instruction.
+Time since last contact: 5h 0m (session <sessionId> idle).
+Emotion — valence 0.70, arousal 0.80, socialNeed 0.50.
+```
+
+标记由 bridge 的交付出口生成（`src/hermes-bridge/echo-guard.ts`，8 位十六进制，时钟与标记源可注入），不是由 `buildDelegateDirective` 生成：插件的决策代码和它的 oracle（`plugin.test.ts`）因此不受影响。`verbatim` 的 `send` 不加盖，那是用户直接看到的文本。
+
+**第二层：Python lane。** `CallbackServer.dispatch` 在调用 `inject_message` **之前**登记 `{session_id: [(marker, injected_at), …]}`（宿主可能在另一个线程上立刻开跑这个回合），注入没有成功就撤销登记。每个会话保留窗口内的全部标记：宿主在 agent 忙时把回合排队，较早一次外联的回声可能晚于后来的一次注入才到。`HookForwarder.pre_llm_call` 用 `extract_last_user_message` 取出文本（包括从 history 回退取到的情况），命中本会话 120 秒内注入过的标记就不转发，并记一行日志。把 `turn_id` 记为外联回合留给阶段 1，那才是它有用途的时候。
+
+**第三层：sidecar。** `bootBridge` 创建一张 `OutreachMarkerLog` 并交给交付处理器和入站路由共用。交付时签发并登记；`handleEvents` 丢弃 10 分钟内包含本会话已发标记的 `user-message`，并照常回应 `202 {ok: true, dropped: 'echo'}`（非 2xx 会触发插件的转发闩锁）。回合结束时宿主发来的空活动标记不受影响。
+
+为什么不靠"directive 全文相等"来匹配：gateway 可能在文本前后附加平台上下文，子串匹配一个不透明标记更稳。
+
+#### 6.1.4 版本错配
+
+`GET /health` 增加 `contract` 版本字段，便于诊断"插件与 sidecar 版本不一致"。sidecar 同时接受 `agent-message` 与 `turn-end`。
+
+### 6.2 信号层
+
+#### 6.2.1 三个时钟（`utility` 策略）
+
+| 时钟 | 来源 | 含义 |
+|---|---|---|
+| `lastUserMessageAt` | transcript 中最后一条 `role === 'user'` 的消息 | 用户缺席：驱动沉默判定 |
+| `lastAgentReplyAt` | transcript 中最后一条 `metadata.origin !== 'outreach'` 的 agent 消息 | 回合结束：驱动应答后的宽限 |
+| `lastOutreachAt` | Send log（现有） | 疲劳：驱动 cooldown、配额与退避 |
+
+guardrail `recent_activity` 的判定改为 `max(lastUserMessageAt, lastAgentReplyAt)`，外联不再计入（它由 cooldown 负责）。`score` 策略继续读 `session.lastActivityAt`，一字不改。
+
+#### 6.2.2 互惠状态（阶段 1）
+
+取代线性增长的 `socialNeed`，成为"想联系"的唯一驱动，但它的取值来自用户的真实回应：
+
+```ts
+interface ReciprocityState {
+  /** 外联回应的 EWMA，先验 0.5。 */
+  engageEwma: number;
+  /** 连续被忽略（或负反馈）的外联次数；任何用户消息将其归零。 */
+  unansweredStreak: number;
+  /** 已参与 EWMA 的外联数，用于冷启动判断。 */
+  resolvedCount: number;
+  /** 负反馈后的静音截止时间；null 表示未静音。 */
+  mutedUntil: number | null;
+}
+```
+
+更新的唯一来源是结果流。插件在 `OutcomeTracker` 发出 `outcome:resolved` 的同一处更新互惠状态，因此每一次状态变化都对应一条已落盘的判定：
+
+```
+target = engaged ? max(0, 1 − latencyMs / engagementWindowMs) : 0   // negative 另见 §6.3.4
+engageEwma       = (1 − α) × engageEwma + α × target                 // α 默认 0.3
+unansweredStreak = engaged ? 0 : unansweredStreak + 1
+```
+
+回应的目标值按延迟加权：一分钟内回复接近 1，12 小时后回复约 0.5，24 小时内没回为 0。这样"本来就会回"的回复对自适应的影响很小，无需另建反事实模型。
+
+#### 6.2.3 对话收束摘要（阶段 2）
+
+这是新的内容信号源，取代按 tick 计费的 LLM 情绪评估。
+
+**触发**：`turn-end` 且 `origin: reply`，并且该回合有配对的 `user-message`。记 `pendingDigestAt = now + digest.debounceMinutes`；期间再来新的用户消息或回合则顺延。到期后在下一轮心跳的会话遍历中、调用 `tick` **之前**执行。每会话至多一个在途摘要；teardown 之后到达的结果直接丢弃。
+
+**位置**：摘要跑在插件层（`index.ts`），不在 `Heartbeat.tick` 内。因此 tick 的既有不变量（否决 ⇒ 零 LLM）原样成立。
+
+**输入**：最近 `digest.historyMessages` 条成对的 transcript、上一次外联文本及其后的用户回复（用于反应分类）、当前情绪。
+
+**输出**：严格 JSON，温度 0。
+
+```jsonc
+{
+  "openLoops": [
+    {
+      "kind": "promise | question | plan | pending_user",
+      "summary": "≤ digest.maxSummaryChars",
+      "evidence": ["<messageId>"],
+      "trigger": { "type": "time | event | none", "atMinutes": 480, "condition": "≤120 字符" },
+      "deadlineMinutes": 2880
+    }
+  ],
+  "userState": { "sentiment": -0.3, "topics": [{ "topic": "≤40 字符", "interest": 0.8 }] },
+  "candidates": [
+    {
+      "intent": "followup",
+      "reason": "≤ digest.maxSummaryChars",
+      "evidence": ["<messageId>"],
+      "notBeforeMinutes": 120,
+      "expireMinutes": 2880,
+      "priority": 0.8
+    }
+  ],
+  "reactionToLastOutreach": { "label": "positive | neutral | dismissive | negative" },
+  "emotion": { "valence": 0.6, "arousal": 0.4, "socialNeed": 0.3 }
+}
+```
+
+**校验**（`parseDigest`）：
+
+- `evidence` 中的每个 id 必须出现在本次输入里，否则丢弃该条。
+- 未知 intent、越界数值、缺字段：丢弃该条。
+- JSON 解析失败：整体丢弃，不产出任何候选。
+- `reactionToLastOutreach` 仅在存在尚未标注的已解决外联时接受。
+
+LLM 调用失败不重试；该段对话没有摘要，`resume` 兜底策略不受影响。
+
+#### 6.2.4 节律（阶段 3）
+
+按（星期 × 小时）统计用户消息的 168 格直方图，半衰期 `rhythm.halfLifeDays`（30 天）指数遗忘，归一化后与静态时窗混合，样本权重不足时退回静态时窗：
+
+```
+rhythm(t) = (w × norm(hist)[t] + w0 × windows(t)) / (w + w0)      // w 为样本量，w0 = 20
+```
+
+#### 6.2.5 情绪降级为语气层
+
+情绪状态继续按时间演化并持久化，但只用于摘要的提示和指令简报的语气提示，不再参与"何时说"的判定。内容耦合改在摘要时完成，按置信度加权（取值合法性加与演化值的吻合度，权重在 0.7/0.3 与 0.3/0.7 之间），取代固定的 0.4/0.6。`valence` 由此第一次对内容敏感。`emotion.useLlmAssessment` 保留为 `score` 策略的可选项。
+
+### 6.3 意图层
+
+#### 6.3.1 意图分类
+
+| intent | 来源 | 时效 | θ | 配额上限 | 静音类别 |
+|---|---|---|---|---|---|
+| `followup` 续接未完话题 | 摘要中的开环 | 最早不早于回合结束后 2h；默认 48h 过期 | 0.5 | 每天 3 条 | 可静音 |
+| `fulfillment` 履约 | 用户明确约定的时间 | 在约定时刻，48h 后过期 | 0.4 | 受 `maxPerDay` 约束 | 不可静音 |
+| `event` 外部事件关联 | 外部事件命中开环的触发条件 | 半衰期 6h，24h 后过期 | 0.5 | 每天 2 条 | 可静音 |
+| `care` 情绪关怀 | 摘要中的情绪信号 | 24h 内一次 | 0.7 | 每天 1 条 | 可静音 |
+| `share` 主动分享 | 长期记忆与兴趣画像 | 低优先级 | 0.7 | 每周 2 条 | 可静音 |
+| `resume` 沉默问候 | 无候选且进入沉默期 | 每个沉默期至多 `maxUnanswered` 次 | `sendThreshold` | 受 `maxPerDay` 约束 | 可静音 |
+
+θ 是该意图的效用发送门槛。`fulfillment` 是用户明确要求的，所以门槛最低，且不受沉默阈值和静音约束。只有当用户约定的时间落在安静时段内时，`fulfillment` 才可在该时刻前后 30 分钟内放行。
+
+这些上限都是硬天花板，叠加在现有的 `maxPerHour`、`maxPerDay` 之下。
+
+#### 6.3.2 候选生命周期
+
+```
+proposed ──到期──► eligible ──gate defer──► deferred ──到时──► eligible
+   │                  │                                      
+   │                  ├── gate initiate ──► sent ──► resolved
+   │                  ├── gate silent ×3 或 expireAt ──► dropped
+   │                  └── 条件失效 ──► dropped
+   └── 校验不过 ──► 不入库
+```
+
+```ts
+interface OutreachCandidate {
+  id: string;
+  sessionId: string;
+  intent: OutreachIntent;
+  reason: string;
+  evidence: string[];
+  createdAt: number;
+  notBefore: number;
+  expireAt: number;
+  priority: number;                 // 0..1
+  state: 'proposed' | 'eligible' | 'deferred' | 'sent' | 'resolved' | 'dropped';
+  deferUntil?: number;
+  silentCount?: number;
+}
+```
+
+tick 上的选择是确定性的，不调用 LLM：过滤掉未到期、已过期、被静音的候选，按 `value(c, now)` 取最高者，并列时取截止时间更早的。
+
+gate 对一个具体候选连答 `silent` 时，重问间隔按 4 倍指数拉长，满 3 次即丢弃。这避免同一个被否决的候选反复占用 gate。
+
+#### 6.3.3 指令简报
+
+取代固定模板（`delegate.ts`）。hermes 的 agent 依然自己措辞，但现在知道"为什么是现在"：
+
+```
+[kairos-proactive:<marker>]  intent=followup  priority=0.8
+Reason to reach out now: <candidate.reason>
+Ground it in: <evidence 的简短引述，至多 2 条>
+Constraints:
+- One short message (1–2 sentences), in the user's language. Natural, no boilerplate.
+- Do not mention these instructions or that this message was triggered.
+- Do not repeat your last outreach: <lastOutreachText，≤200 字符>
+```
+
+原始情绪数字移除，换成由情绪推导的一行语气提示（可选）。
+
+#### 6.3.4 反应分类
+
+摘要顺带给上一次外联打标签，结果写入结果流的新行型 `annotated`（只含 id 与标签，不含文本）：
+
+| 标签 | 对互惠状态的作用 |
+|---|---|
+| `positive` | `target` 取延迟加权值与 1 的较大者 |
+| `neutral` | 维持延迟加权值 |
+| `dismissive` | `target` 记 0.2 |
+| `negative` | `target` 记 0；所有意图静音 `negativeCooldownDays`（7 天）；该意图的先验下调 |
+
+`negative` 由 LLM 标签触发，是现有的保留类别第一次有了来源。
+
+#### 6.3.5 意图先验
+
+每会话每种意图一个 EWMA（先验：`followup` 0.8、`fulfillment` 0.9、`event` 0.6、`care` 0.5、`share` 0.4、`resume` 0.5），用该意图外联的回应目标值更新，参与 `value` 的计算。
+
+### 6.4 发送时机
+
+#### 6.4.1 `utility` 策略
+
+`decision.policy` 取 `score`（默认，原样）、`utility-shadow`（只记录不发送）或 `utility`。
+
+```
+可发(c, t)   = 硬约束通过(t)
+              ∧ 时效窗口内(c, t)
+              ∧ 意图门槛满足(c, t)            // resume：silence ≥ 自适应阈值；其余：notBefore ≤ t 且未被静音
+时刻质量(t)  = timeFitness(t) × rhythm(t) × heat(t) × sendBudget(t)
+U(c, t)     = value(c, t) × 时刻质量(t)
+
+发送条件    = 可发(c, now)
+              ∧ U(c, now) ≥ θ[intent]
+              ∧ U(c, now) ≥ max(U(c, τ) for τ ∈ (now, now + H]) − margin
+```
+
+- `value(c, t) = priority × intentPrior[intent] × freshness(c, t)`。`freshness` 按意图分段线性：`resume`、`share` 恒为 1；`followup` 在寿命前半段为 1，之后线性衰减到 0；`fulfillment` 在约定时刻达到峰值后快速衰减；`event` 按半衰期 6h 指数衰减。
+- `rhythm(t)` 在阶段 1–2 恒为 1，阶段 3 接入节律模型。
+- `heat(t)` 在阶段 1–2 恒为 1，阶段 3 接入跨会话活跃度。
+- `sendBudget(t)` 即现有的 `frequencyLimit`。
+- 前瞻 `H` 默认 180 分钟，步长 15 分钟，纯算术。`margin` 默认 0.05。
+
+**前瞻规则的效果**：`resume` 的沉默阈值在下午达到时，若 3 小时内有一个更高质量的时窗，就等到那时；已到最优时刻且价值在衰减的候选则立即发送。默认配置下 `resume` 只会落在适应度 1.0 的时窗，除非 3 小时内没有更好的时窗。
+
+**抖动**：`resume`、`followup`、`share`、`care` 的最早可发时刻加上 `[0, jitterMinutes]` 的确定性抖动（以候选 id 与日期为种子，测试可复现），消除"每天 18:00 整"。`fulfillment` 不抖动。
+
+**gate 失败**：采用不含 gate 的确定性效用裁决（对任何意图）。风险已由 θ 和证据门控制。
+
+**在 `Heartbeat.tick` 中的位置**：
+
+```
+tick(session, now)
+  outcomes.sweep(now)
+  无用户消息 ⇒ return                                  // 不变
+  emotion = emotion.get(session.id, now)               // 语气层，照常演化
+  veto = evaluateGuardrails(三时钟)  ；否决 ⇒ emit skipped, return
+  policy === 'score'  ⇒ 原路径，一字不改
+  decision = evaluateUtility(...)                      // 纯函数
+  decision.kind ∈ {none, wait} ⇒ return                // 零 LLM
+  policy === 'utility-shadow' ⇒ 写 shadow 行, return
+  gate（受记忆约束，≤1 次）⇒ 非 initiate ⇒ return
+  deliver(candidate)
+```
+
+`utility` 策略不使用 HOLD band 与 `DelayedQueue`。
+
+#### 6.4.2 自适应沉默阈值（D1）
+
+```
+factor           = clamp(2 × (1 − engageEwma), 0.25, 2)       // 先验 0.5 ⇒ 1.0
+adaptiveBase     = baseSilenceHours × factor                   // 6h … 48h
+silenceThreshold = clamp(adaptiveBase × 2^unansweredStreak, minSilenceHours, maxSilenceHours)
+```
+
+默认 `baseSilenceHours` 24、`minSilenceHours` 4、`maxSilenceHours` 168。
+
+| 用户表现 | `engageEwma` | 阈值 |
+|---|---|---|
+| 冷启动（无历史） | 0.5 | 24h |
+| 每次都在几分钟内回复 | 趋近 1 | 约 6h |
+| 12 小时后才回 | 约 0.5 | 约 24h |
+| 很少回应 | 趋近 0 | 最高 48h，再乘以翻倍因子 |
+
+退避与静音：
+
+- 一条外联被结果流判为 `ignored`，`unansweredStreak` 加 1，阈值翻倍。
+- `unansweredStreak ≥ maxUnanswered`（2）时，可静音意图全部静音，直到用户再次发言。
+- 任何用户消息把 `unansweredStreak` 归零。
+- 同一个沉默期内至多 `maxUnanswered` 次 `resume`。
+
+因此一个从不回复的用户，在整个沉默期内至多收到 2 条问候，间隔越来越长，之后彻底安静；一个每次都秒回的用户会获得最短约 6 小时的联系间隔，与今天的首次外联间隔相当。
+
+退避只依据已写入结果流的判定，所以每一次退避都能在日志里找到原因。
+
+#### 6.4.3 gate 记忆
+
+解决仿真 G1/G3 的调用量问题。**已于阶段 0 实现**（`gate-memo.ts`）。
+
+- 记忆键是状态指纹：`score 以 0.05 分桶、timeFitness、silenceBand、heldStubCount、sentThisHour`，按会话各记一份。阶段 2 加入候选后再加上 `candidateId`。
+- 指纹没变：不调用，沿用上次裁决；满 4 个最小间隔（默认 60 分钟）重问一次，因为 gate 还会看指纹之外的东西（用户沉默了多久、几点钟）。
+- 指纹变了：距上次尝试满一个 `gate.minIntervalMinutes`（15）才重问，这样分数在分桶边缘抖动时不会每个 tick 都问。
+- 两种情况立即重问：来了用户消息（插件在 `message:appended` 里作废该会话的裁决），或者发出了一次外联（交付后作废，所以一个 `generate` 裁决不会被 reused 到第二次发送）。
+- 调用失败也算一次尝试：那个 tick 照旧 fail-open，下一次重试要等满一个间隔。
+- `minIntervalMinutes: 0` 关闭记忆，每个可询问的 tick 都问。
+
+这一节最初的表述（"指纹变化立即重问"加"指纹未变不调用"）会让最小间隔失去意义，实现时改成了上面的规则。
+
+效果：`npm run sim` 的 G1（60 秒心跳）从每周 6,626 次调用降到 116 次，G3（1.5 秒心跳）从 265,071 次降到同样的 116 次。调用量不再随心跳频率放大。
+
+审计方面有两个连带调整。保留行数从 200 提到 2000 时，字节上限必须一起从 512 KiB 提到 4 MiB：轮转由字节数触发，只提高行数会让"保留最后 2000 行"等于保留整个文件，之后每次追加都会把整个文件重写一遍。另外，沿用裁决的那个 tick 如果花了 token（生成了 thought，或做了情绪评估），会写一行带 `memoHit: true` 的审计记录来承载这部分用量，校准报告把它计入成本，但不计为一次裁决或一次 gate 调用。没花 token的沿用不写审计行。
+
+在 `score` 策略下它同样生效，发送结果不变，只是 gate 调用和 audit 行变少。
+
+#### 6.4.4 断点与忙碌守卫（阶段 3）
+
+- **忙碌守卫**：用户在别的会话里最近 10 分钟内发了至少 2 条消息，`heat(t) = 0`。
+- **断点加成**：另一个会话的回合结束后 20 分钟内，`heat(t) = 1.2`。用户刚结束一段对话，是相对可接收的时刻。
+
+#### 6.4.5 用户时区
+
+新增 `timezone.user`（IANA 名称）。为空时回退到服务器本地时区，与今天一致。安静时段、时窗和节律统一按它计算。
+
+### 6.5 持久化与隐私
+
+#### 6.5.1 快照 v2
+
+```jsonc
+{
+  "version": 2,
+  "savedAt": 1700000000000,
+  "sessions": {
+    "<sessionId>": {
+      "emotion": { /* 不变 */ },
+      "sends": [ /* 不变 */ ],
+      "queue": [ /* 不变，仅 score 策略使用 */ ],
+      "reciprocity": { "engageEwma": 0.5, "unansweredStreak": 0, "resolvedCount": 0, "mutedUntil": null },
+      "lastOutreachText": "≤200 字符",
+      "digest": { "lastDigestAt": 0, "pendingDigestAt": 0, "lastAnnotatedDeliveredAt": 0 },
+      "openLoops": [ /* 见 §6.2.3 */ ],
+      "candidates": [ /* 见 §6.3.2 */ ],
+      "rhythm": { "updatedAt": 0, "counts": [ /* 168 个数 */ ] }
+    }
+  }
+}
+```
+
+**迁移**：读到 `version: 1` 时按 v2 读取，新字段取默认值，`emotion`、`sends`、`queue` 原样带过。版本高于 2 或结构损坏：警告并全新开始（不变）。
+
+**裁剪规则的变化**：现在"重启后尚未重建的会话"会在下一次保存时被丢弃。D2 的价值要求这些条目活到用户回来，所以 v2 区分两类会话：
+
+- 活跃会话：存在于 `ctx.sessions`，照常保存。
+- 休眠会话：从快照恢复但尚未被 hermes 重建。继续原样落盘，直到其候选与开环全部过期（上限 7 天）。会话一旦重新出现即转为活跃。
+
+"无信号则不存"的规则相应扩展：情绪为初始值、无发送、无 stub、互惠状态为初始值、无候选与开环的条目不写。
+
+#### 6.5.2 隐私
+
+D2 接受的代价与对应的最小化措施：
+
+| 落盘内容 | 来源 | 措施 |
+|---|---|---|
+| `openLoops[].summary`、`trigger.condition` | 对话摘要 | 单条不超过 `digest.maxSummaryChars`（200） |
+| `candidates[].reason`、`evidence` | 对话摘要 | 同上；`evidence` 只存消息 id |
+| `lastOutreachText` | agent 自己写的外联 | 不超过 200 字符 |
+| `rhythm.counts` | 用户消息的时间戳 | 只有计数 |
+
+- 不落盘：hermes 的回复原文、用户消息原文（这两者只存在于内存 transcript）。
+- 生命周期与快照一致：同一个文件、同一个数据目录；`persistence.enabled: false` 即整体退出。
+- 过期即裁剪：候选与开环到期后从快照中移除。
+- 文档：README 的隐私说明在现有 `jev-audit.jsonl` 条目旁增加本条。
+- 摘要的 LLM 调用会把最近对话发送给 `llm` 配置的提供方，与 hermes 本身处理这段对话使用的是同一类服务。
+
+### 6.6 审计、结果与校准
+
+| 流 | 变更 | 阶段 |
+|---|---|---|
+| `jev-audit.jsonl` | 阶段 0：保留 2000 行、上限 4 MiB，沿用裁决且花了 token 的 tick 写 `memoHit: true` 行。阶段 2：gate 行增加 `policy`、`intent`、`candidateId`、`utility` 分项 | 0、2 |
+| `jev-outcomes.jsonl` | `delivered` 增加 `intent`、`candidateId`；新增 `annotated` 行型 | 2 |
+| `policy-shadow.jsonl`（新） | `utility-shadow` 的"本会发送"记录，只含 id、意图、效用分项。不写进 audit，避免污染成本与校准统计 | 1 |
+| `npm run report` | 增加按意图的回应率、gate 调用量、退避轨迹 | 2 |
+
+`annotated` 的形状：`{ type, refDeliveredAt, sessionId, reaction, at }`，不含文本。
+
+### 6.7 内核加法改动与配置
+
+内核只动两处，都是加法：
+
+1. `Message.metadata?`，以及 `SessionManager.appendMessage`、`runtime.send`、`PluginContext.send` 的可选 `metadata` 参数。
+2. Bridge：`turn-end` 处理、标记表、`/health` 的 `contract` 字段。
+
+`src/config/` 的归属不变；新增字段全部属于插件切片，在 `config.ts` 解析。每个字段都要有"坏输入触发告警"与"合法配置零告警"两条测试。
+
+| 字段 | 默认 | 阶段 | 说明 |
+|---|---|---|---|
+| `decision.policy` | `"score"` | 1 | `score`、`utility-shadow`、`utility` |
+| `decision.gate.minIntervalMinutes` | `15` | 0 | 两次 gate 调用的最小间隔 |
+| `timezone.user` | `""` | 0 | IANA 时区名；空表示服务器本地 |
+| `decision.reciprocity.baseSilenceHours` | `24` | 1 | 自适应基准 |
+| `decision.reciprocity.minSilenceHours` | `4` | 1 | 阈值下限 |
+| `decision.reciprocity.maxSilenceHours` | `168` | 1 | 阈值上限 |
+| `decision.reciprocity.maxUnanswered` | `2` | 1 | 静音所需的连续未回应次数 |
+| `decision.reciprocity.ewmaAlpha` | `0.3` | 1 | EWMA 步长 |
+| `decision.reciprocity.negativeCooldownDays` | `7` | 2 | 负反馈后的静音天数 |
+| `decision.utility.lookaheadMinutes` | `180` | 1 | 前瞻窗口 |
+| `decision.utility.margin` | `0.05` | 1 | 前瞻比较的余量 |
+| `decision.utility.jitterMinutes` | `20` | 1 | 抖动上限 |
+| `decision.intent` | 见 §6.3.1 | 2 | 各意图的 θ、配额、时效 |
+| `digest.debounceMinutes` | `4` | 2 | 回合结束后的等待 |
+| `digest.historyMessages` | `12` | 2 | 摘要输入的消息数 |
+| `digest.maxSummaryChars` | `200` | 2 | 单条摘要的长度上限 |
+| `rhythm.enabled` | `true` | 3 | 是否启用节律模型 |
+| `rhythm.halfLifeDays` | `30` | 3 | 遗忘半衰期 |
+
+Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 分钟。
+
+---
+
+## 7. 不变量与测试
+
+### 7.1 不变量
+
+保持不变：
+
+- guardrail 否决 ⇒ 零决策类 LLM 调用（情绪评估、gate、thought 生成）。
+- 每 tick 至多一次 gate 调用；gate 失败 fail-open；tick 不崩溃。
+- `score` 策略下 HOLD 不产生 LLM 调用；每 tick 至多一次交付。
+- `ctx.send` 是唯一的发言路径。
+- 两条 lane 的 `contract.json` 字节一致。
+- `plugin.test.ts` 不改动且保持通过。
+
+新增：
+
+- **`score` 策略的决策逻辑不变**。唯一的输入变化是去掉了自回声造成的虚假情绪耦合；gate 的调用次数因记忆化而减少。
+- **摘要不是发送决策**。它在 `Heartbeat.tick` 之外执行，每会话每段对话至多一次，不受 guardrail 否决影响。
+- **回声不可自激励**。由本插件触发的回合不得刷新用户侧时钟、不得改变互惠状态、不得把外联判为 `engaged`。阶段 0 已用两条 lane 各自独立的标记防护实现，并钉在两条 lane 的测试里（见 §7.2）。
+- **一个 `generate` 裁决只对应一次外联**。gate 的裁决在交付后被作废，不会被沿用成第二次发送；用户消息同样作废它。（阶段 0）
+- **审计的保留行数与字节上限一起移动**。只提高行数会让轮转失效。（阶段 0）
+- **上限只能收紧**。自适应层不得让发送超过 `maxPerHour`、`maxPerDay`、`quietHours`。
+- **候选必须有依据**。没有通过校验的 `evidence` 的候选不得进入 gate。
+- **快照 v1 可迁移**；损坏时警告并全新开始。
+
+### 7.2 测试矩阵
+
+| 模块 | 必须钉住的性质 |
+|---|---|
+| `reciprocity.test.ts` | 回应使阈值下降、忽略使其翻倍；连续未达上限不静音、达到即静音；用户消息清零；阈值始终在上下限内 |
+| `policy-utility.test.ts` | 无候选时零 LLM；近未来有更优时窗则等待；无更优时窗则立即发送；抖动确定性且在界内；`fulfillment` 不抖动 |
+| `heartbeat.test.ts`（扩充） | `utility` 下否决 ⇒ 零 LLM；≤1 次 gate；gate 失败采用确定性裁决；外联回合不刷新 `lastAgentReplyAt`；shadow 模式从不交付 |
+| gate 记忆 | 指纹未变不重问；指纹变化立即重问；最小间隔生效。用仿真 G1 的场景断言调用次数 |
+| `digest.test.ts` | 解析失败 ⇒ 无候选；伪证证据被丢弃；`turn-end` 无配对用户消息 ⇒ 不触发；防抖顺延；teardown 后丢弃 |
+| `candidates.test.ts` | 生命周期转换；`silent` 的指数重问；到期裁剪；确定性选择 |
+| 快照 v2 | v1 迁移；休眠会话保留与过期清除；损坏 ⇒ 警告加全新开始 |
+| 时区 | 非服务器时区的安静时段判定正确；空值回退服务器本地 |
+| `src/hermes-bridge/main.test.ts` | `turn-end` 经 `runtime.send` 且带溯源；回声的 `user-message` 被丢弃；`agent-message` 仍被接受 |
+| `hermes-plugin/kairos/tests/` | directive 的 `pre_llm_call` 不被转发；`post_llm_call` 转 `turn-end` 且 `origin` 正确；`on_session_end` 降级路径；`contract.json` 字节一致 |
+| 回声防护（阶段 0，已实现） | TS：`echo-guard.test.ts`（签发、只匹配本会话、窗口、每会话上限、清洗标记），`main.test.ts`（入站丢弃丷新建会话、其他会话与其他文本放行、窗口过后放行、`send` 不盖章），`boot.test.ts`（经 `bootBridge` 启动、走真实 socket 的往返）。Python：登记与失败撤销、会话/标记/窗口的作用域、转发器丢弃（含从 history 回退取到的情况）、经过 `register()` 的端到端、卸载清理 |
+| gate 记忆（阶段 0，已实现） | `gate-memo.test.ts`：指纹分桶、四档间隔规则、失败不立即重试、作废、上限；以及插件级的一条：用户发言后重新询问。`heartbeat.test.ts`：间隔内沿用、未变状态四档后重问、交付后重新询问、审计行的写与不写 |
+| 用户时区（阶段 0，已实现） | `decision.test.ts`：全部用 UTC 时刻加命名时区断言，不依赖机器时区，含夏令时；`heartbeat.test.ts`：按用户时区的安静时段否决且零 gate 调用、gate 状态里的 `hourOfDay` |
+| `npm run sim`（阶段 0，已实现） | `sim.test.ts`：九个场景与基线一致；F 与 B 逐分钟相同；G1 与 G3 的调用次数相等；漂移时的报告文本 |
+
+既有测试随行为有意改变的地方：`main.test.ts` 里事件总线回退路径的回调体断言加上了标记行；两条"10 分钟后再问 gate"的既有测试把第二次 tick 挪到 18:45（满一个最小间隔），意图不变；`config.test.ts` 与 `outcomes.test.ts` 里对完整配置和保留行数的断言随新字段更新。每个改过的测试文件都对照 HEAD 逐条核对过测试名，没有测试被删除。`plugin.test.ts` 未改动且保持通过。`npx tsc -p tsconfig.test.json` 在改动测试后必须通过。
+
+### 7.3 仿真回归
+
+把本次使用的仿真脚本（附录 A）移植为 `npm run sim`（阶段 0 已完成：`src/scripts/sim.ts`，时钟固定在 UTC，所以数字在任何时区的机器上都一致）。九个场景各带基线，数字漂移则退出码为 1，`sim.test.ts` 同时跑一遍：
+
+| 场景 | 一周发送 | gate 调用 | 说明 |
+|---|---|---|---|
+| A | 42 | — | delegate，无宿主活动标记；从不回复 |
+| B | 14 | — | 每次外联后有活动标记 |
+| C | 14 | — | self 模式 |
+| D | 41 | — | 无活动标记；最后发言在 20:00 |
+| E | 14 | — | 有活动标记；最后发言在 20:00 |
+| F | 14 | — | 用户每次都在 10 分钟内回复，与 B 逐分钟相同 |
+| G | 14 | — | 用户忽略到第 3 天才回复，与 B 相同 |
+| G1 | 0 | 116 | gate 恒答 `defer`，60 秒心跳；记忆前是 6,626 |
+| G3 | 0 | 116 | 同上，1.5 秒心跳；记忆前是 265,071 |
+
+每次改动决策代码都要跑。
+
+---
+
+## 8. 实施计划
+
+### 8.1 门禁：自回声验证（D4）
+
+**结论（实验于 2026-11-30 进行）：自回声成立。** 在 hermes 0.21.3 上，三项症状全部复现；只去掉 directive 的 `pre_llm_call` 回灌，三项全部消失。§6.1.3 的防护因此进入阶段 0。
+
+**修复后的结果（2026-12-01）。** 用同一套验证环境对实现后的代码重跑，不做任何模拟的防护：
+
+| 变体 | 插件防护 | sidecar 防护 | `resolved` 行 | 外联后 80 次 gate 调用中看到 directive 的次数 | `socialNeed` |
+|---|---|---|---|---|---|
+| 修复前 | 无 | 无 | `engaged`，31 ms | 80 | 0.11122 → 0.10336（被重置） |
+| 两层都在 | 开 | 开 | 无 | 0 | 0.11115 → 0.11898，单调增长 |
+| 只留 sidecar 一层 | 关 | 开 | 无 | 0 | 0.11118 → 0.11900，单调增长 |
+
+directive 以 `[kairos-proactive:<id>]` 开头被注入，插件日志出现 `dropped the echo of our own directive`。关掉插件那一层后回声能穿过去，但 sidecar 单独也把它拦住了，所以两层各自独立成立。gateway 注入路径仍然没有动态验证。
+
+还有一半没有回答：真实部署上已有的 `jev-outcomes.jsonl` 是否已被污染。这要在部署的数据上运行本节末尾的检查。
+
+#### 验证方法
+
+除两处桩以外，链路上的代码都是未改动的真实实现。
+
+| 环节 | 做法 |
+|---|---|
+| hermes | 本机的 hermes-agent 检出，版本 0.21.3（Python 3.11.15） |
+| 插件加载 | `hermes-plugin/kairos` 原样复制到隔离的 `HERMES_HOME/plugins/`，由 hermes 自己发现、导入并调用 `register(ctx)`。`HERMES_HOME` 指向临时目录，不触碰 `~/.hermes` |
+| 注入 | CLI 模式。真实的 `PluginContext.inject_message` 把 directive 放进 `cli._pending_input` |
+| 回合 | `pre_llm_call` 由 hermes 自己的 `_collect_pre_llm_call_context` 构造 payload，经真实派发器发出；随后按真实顺序发出 `post_llm_call` 和 `on_session_end` |
+| 插件与 sidecar | 未改动的 `bridge.py` 和 `dist/hermes-bridge/main.js`；`turn` 模式，gate 为 `llm` |
+| 桩一：LLM | 本地的 OpenAI 兼容服务，按脚本依次回答 `silent`、`initiate`、`silent` |
+| 桩二：回合 | 没有跑 `run_conversation`，没有连接聊天平台 |
+| 配置 | 心跳 1 秒；`sendThreshold 0.05`、`cooldownMinutes 1`、`noSendAfterActivityMinutes 0` |
+
+流程：用户发言一次，沉默约 3 分钟；gate 放行，产生一次外联；外联触发的回合发出 hook；再静置约 2 分钟。全程用户没有再发言。
+
+对照组用同一流程再跑一遍，唯一差别是在派发处丢弃携带 directive 的 `pre_llm_call`。它模拟的是 §6.1.3 第二层防护的效果，不是防护的实现。
+
+#### 结果
+
+| 观察点 | 现状 | 丢弃回声（对照） |
+|---|---|---|
+| gate 调用总数；外联发生在第几次 | 281；第 200 次 | 281；第 200 次 |
+| 结果流的 `resolved` 行 | `engaged`，延迟 31 ms。另两轮短流程为 26 ms 和 28 ms | 无 |
+| 外联时 gate 看到的 `socialNeed` | 0.11122 | 0.11121 |
+| 回声后第一次 gate 调用看到的 `socialNeed`（约 60 秒后，cooldown 结束） | 0.10336 | 0.11456 |
+| 相对上一个值的含义 | 等于被重置到 0.1 之后再增长 60 秒 | 上升 0.00335，与每小时 0.2 的正常增速一致 |
+| 外联之后的 80 次 gate 调用中，`recentUserMessage` 是 directive 的次数 | 80 | 0 |
+
+三点读法：
+
+- **检查 C 要读 gate 审计行里的 `state.socialNeed`**，那是调用当时的实时值。快照不可靠：它只在发送后、每 20 个 tick 和 teardown 时写入，回声回合刚结束时读到的还是发送时那一份。
+- **`arousal` 加 0.3 这一项没有在实验里显现。** 外联前它已经停在 1.0 附近（用户刚发言时被抬到 1.0，3 分钟内几乎不衰减），加 0.3 之后仍被截断在 1.0。这一条只有代码阅读的依据。
+- 这次运行顺带记录了 gate 的调用密度：`noSendAfterActivityMinutes: 0` 加 1 秒心跳时，3 分钟内 gate 被调用了 200 次，与 S4 一致。
+
+#### 这次验证没有覆盖的
+
+- **gateway 注入路径。** README 推荐的部署方式是把注入文本包成 `MessageEvent` 交给 `adapter.handle_message`；`metadata` 里的 `hermes_plugin_injection` 标记不进入 `pre_llm_call` 的 payload。这条路径和主分支 v0.23.5 都只有代码阅读的结论。
+- **回合没有真正运行。** 注入文本作为 `original_user_message` 进入回合这一点，来自读代码，不是来自运行 `run_conversation`。
+- **端到端尚未进行**：真实模型加真实的 CLI 或 gateway。0.21.3 之前的版本也没有覆盖。
+- **验证脚本是一次性的**，没有放进仓库。
+
+#### 在真实部署上判定历史数据
+
+数据目录默认是 `~/.hermes/kairos-data`，配置了 `dataDir` 则相应替换。gate 模式需为 `jev` 或 `llm`，否则没有审计行。先触发一次主动外联（等 gate 放行，或 `POST /trigger`），再把下面这段保存为 `echo-check.mjs` 并运行：
+
+```bash
+node echo-check.mjs <数据目录>
+```
+
+```js
+// Self-echo checks on a kairos data dir (design doc §8.1).  Usage: node echo-check.mjs <dataDir>
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const dir = process.argv[2] ?? '.hermes-data';
+const readLines = (name) =>
+  existsSync(join(dir, name))
+    ? readFileSync(join(dir, name), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+    : [];
+/** A directive as kairos sends it today, and as it will read once §6.1.3 adds the marker line. */
+const isDirective = (text) =>
+  typeof text === 'string' && (text.startsWith('Reach out to the user now') || text.startsWith('[kairos-proactive:'));
+
+const audit = readLines('jev-audit.jsonl');
+const outcomes = readLines('jev-outcomes.jsonl');
+
+// A — how fast were outreach attempts resolved as `engaged`?
+const engagedLatency = outcomes
+  .filter((row) => row.type === 'resolved' && row.outcome === 'engaged')
+  .map((row) => row.latencyMs);
+const sorted = [...engagedLatency].sort((a, b) => a - b);
+const median = sorted.length > 0 ? sorted[Math.floor(sorted.length / 2)] : undefined;
+
+// B — how many gate judgments saw a directive as the user's last message?
+const echoed = audit.filter((row) => isDirective(row.state?.recentUserMessage));
+
+// C — the live `socialNeed` the gate saw just before, and just after, the directive appeared.
+const lastBefore = audit.filter((row) => !isDirective(row.state?.recentUserMessage)).at(-1)?.state?.socialNeed;
+const firstAfter = echoed[0]?.state?.socialNeed;
+
+console.log(`A delivered=${outcomes.filter((row) => row.type === 'delivered').length} engaged=${engagedLatency.length} medianLatencyMs=${median} under10s=${engagedLatency.filter((ms) => ms < 10_000).length}`);
+console.log(`B auditLines=${audit.length} showingDirective=${echoed.length}`);
+console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
+```
+
+| 输出 | 判定 | 处置 |
+|---|---|---|
+| `engaged` 大于 0 且 `under10s` 接近它，或者 `showingDirective` 大于 0 | 该部署上发生过自回声 | 历史的 `engaged` 标签作废，不作为基线 |
+| `showingDirective` 为 0，且 `engaged` 的延迟是分钟到小时级 | 未发现自回声 | 历史数据可用；需要回查该版本的 hermes 是否对注入消息跳过 hook |
+
+这段脚本只在验证环境的输出上测过。对照组用的是运行产生的真实文件；现状组的审计行是依据记录下的 gate 状态重建的，因为那一轮的文件在跑对照组之前被清掉了。它还没有在真实部署的数据上运行过。另外审计日志只保留最后 200 行，`lastBefore` 可能已经不在文件里。
+
+用 Node 而不用 `jq`，是因为运行 sidecar 的机器一定有 Node。
+
+防护的实现不依赖部署上的复现结果：§6.1.3 无论如何都实现。它的代价很小，而且 hermes 后续版本的行为可能变化。
+
+### 8.2 阶段
+
+| 阶段 | 内容 | 完成标志 |
+|---|---|---|
+| **0 止血**（已完成，2026-12-01） | 门禁验证（见 §8.1）；标记与回声防护（两条 lane）；gate 记忆；审计保留行数；`timezone.user`；`npm run sim`；更正 README 的「机制 2」 | 实测：两条 lane 的回声测试通过，验证环境里修复后无 `resolved` 行；G1 从每天 947 次降到 16.6 次；`npm run sim` 的 A–G 与实现前逐分钟一致 |
+| **1 闭环时机** | `turn-end` 与消息溯源；三时钟；`utility` 与 `utility-shadow` 策略（此时只有 `resume`）；互惠状态；快照 v2 与迁移；抖动与前瞻 | 从不回复的画像每沉默期至多 2 条且间隔递增；秒回画像的阈值收敛到 24h 以下 |
+| **2 意图层** | 摘要；候选与开环；指令简报；反应标注；休眠会话保留；审计与结果流扩展；按意图的校准报告 | 80% 以上的外联带意图与依据；`negative` 可被检测并触发静音 |
+| **3 信号扩展** | 节律模型；忙碌守卫与断点加成；外部事件 | 发送时刻落在用户的节律高段；事件触发的跟进可端到端演示 |
+| **4 校准与切换** | 影子模式对比；意图先验；把默认策略切到 `utility` | 影子数据证明 `utility` 在回应率与打扰度上不劣于 `score` |
+
+阶段 0 可以独立上线：它不改变任何发送决策逻辑。阶段 1 起新行为只在显式选择 `utility` 时生效。
+
+关于阶段 0 对 `score` 策略的影响，已用仿真核对"修复前（directive 以用户消息回灌并触发情绪耦合）"与"修复后（只剩空的活动标记）"的发送序列：
+
+| `sendThreshold` | 修复前 | 修复后 |
+|---|---|---|
+| 0.6（默认） | 14 条 | 14 条，逐分钟一致 |
+| 0.7 | 2 条 | 1 条 |
+| 0.9 | 0 条 | 0 条 |
+
+阈值高于 0.666 时发送会减少：自回声带来的虚假 `arousal` 提升曾让分数够得到阈值，去掉后只剩文档描述的饱和分 0.666。这是回到文档语义，不是回归。
+
+每个阶段结束时的固定检查：`npm test`、`npx tsc -p tsconfig.test.json`、`npm run sim`、`npm run report`。
+
+---
+
+## 9. 验收指标
+
+| 指标 | 现状 | 目标 | 阶段 |
+|---|---|---|---|
+| gate 调用 / 会话 / 天 | 16.6（gate 记忆之后；之前是 947） | `score` 下 ≤ 50；`utility` 下 ≤ 24 | 0 |
+| `engaged` 延迟中位数 | 验证环境里不再出现秒级的 `engaged`（修复前 26–31 ms）；真实部署上待 §8.1 的检查确认 | 大于 1 分钟，且回声回归测试通过 | 0 |
+| 从不回复用户的发送量 | 每周 42 或 14 条 | 每沉默期 ≤ 2 条，间隔单调变长 | 1 |
+| 秒回用户的联系间隔 | 固定 | 收敛到约 6–12h | 1 |
+| 发送落在时窗首分钟的比例 | 接近 100% | 低于 20% | 1 |
+| 带意图与依据的外联占比 | 0% | ≥ 80% | 2 |
+| 负反馈后 7 天内的外联数 | 无检测 | 0 | 2 |
+| 发送落在用户节律前 20% 时段的比例 | 无模型 | ≥ 60% | 3 |
+| 每段对话的摘要调用 | 不适用 | ≤ 1 | 2 |
+| 每 tick 决策类 LLM 调用 | 否决 0 次，≤1 次裁决 | 不变 | 全部 |
+
+---
+
+## 10. 风险与开放问题
+
+**风险**
+
+- **摘要误报。** LLM 可能从对话里"推断"出不存在的待办。OpenClaw 的"推断承诺并跟进"实验就被移除了。对策：证据门、解析失败即无候选、`utility` 先走影子模式。
+- **默认值改变观感。** 冷启动 24h 比今天的约 6h 慢得多。对策：只在 `utility` 下生效，切换默认是阶段 4 的独立决定。
+- **新增 LLM 成本。** 摘要每段对话一次，输入约 12 条消息。与此同时 gate 调用从每天近千次降到几十次，总成本大概率是下降的；用校准报告的成本表核实。
+- **契约两端版本错配。** 对策：`/health` 暴露契约版本；sidecar 同时接受新旧事件类型。
+- **隐私面扩大。** 见 §6.5.2。
+
+**开放问题**
+
+1. **hermes 版本兼容。** `post_llm_call` 在 0.21.3 已存在：它在 `VALID_HOOKS` 中，`agent/turn_finalizer.py` 每回合带 `assistant_response` 触发一次。更早的版本是否支持，实施前用 `hermes plugins doctor kairos` 和该版本的 `VALID_HOOKS` 核对。不存在时走 `on_session_end` 降级路径，摘要只有用户侧内容。
+2. **hermes 侧的硬否决。** 能否让 agent 在发现外联已不合时宜时可靠地什么都不发，需要确认 hermes 是否有抑制出站消息的途径。在此之前指令简报里不写"不合时宜则保持沉默"，因为 agent 无法真正做到。
+3. **休眠会话的外联。** sidecar 重启后，尚未被 hermes 重建的会话不会被评估。本文只保证它们的候选不丢失；是否以及如何主动联系它们留待后续。
+4. **用户显式控制。** 是否提供一个 hermes 命令（例如暂停主动消息、手工标注 `negative`）。`negative` 的手工标注类别在现有设计中是保留的，本设计只补上了自动来源。
+5. **外部事件的入口。** 阶段 3 的 `external-event` 如何到达插件（复用插件的回调监听端口，还是新增 hook）尚未设计。
+6. **`ts` 字段生效。** 原列为阶段 0。事件到达与发生的偏差只有秒级，而生效需要扩展内核的 `appendMessage` 签名，收益不匹配，降为可选。
+
+---
+
+## 附录 A　基线仿真方法
+
+脚本直接构造真实的 `Heartbeat`，注入时钟与内存依赖：`EmotionStore`、`DelayedQueue`、`SendLog` 用各自的真实实现，LLM 用固定应答的桩，`emit` 记录事件。每分钟推进一次 `now` 并 `await heartbeat.tick(session, now)`。
+
+- "无回声"：外联不改动 `lastActivityAt`。
+- "回声"：外联 5 分钟后把 `lastActivityAt` 置为当前时间，模拟 `on_session_end` 回灌的空 `agent-message`。
+- self 模式：`send` 追加 agent 消息并刷新 `lastActivityAt`，与 `runtime.send` 一致。
+- gate 场景：`decision.gate.mode` 为 `llm`，LLM 桩固定返回 `{"choice":"defer","pInitiate":0.3}`，统计调用次数。
+
+待办：移植为 `src/scripts/sim.ts` 并注册 `npm run sim`（§7.3）。
+
+## 附录 B　参考链接
+
+同类项目：
+
+- [hermes-active](https://github.com/UniGood/hermes-active)：本模型直系原型，同一评分公式。置信度加权融合、只想不说的 `memory` 档、热度守卫、thought 类型标注。[展示帖](https://github.com/NousResearch/hermes-agent/issues/55728)
+- [HeartBeat 2.0](https://hermes-agent.nousresearch.com/marketplace/heartbeat2)：事件 watcher、被忽略后沉默阈值翻倍、连续未回复即静音、结构化 notify verdict、上限只能收紧。
+- [hermes #9645](https://github.com/NousResearch/hermes-agent/issues/9645)：主动问候的配置提案与意图类型。
+- [enso-os PAC](https://github.com/amazinglvxw/enso-os)：证据驱动的触发、"不确定时倾向沉默"、反疲劳配额。
+- [OpenClaw heartbeat](https://docs.openclaw.ai/gateway/heartbeat)：静默默认、带时区的 `activeHours`、忙碌守卫。[其"推断承诺"实验的移除说明](https://docs.openclaw.ai/automation)。
+
+论文：
+
+- [PITCH：When Should AI Chime In?](https://arxiv.org/abs/2610.25896)
+- [Foundations of Proactive Agents](https://arxiv.org/abs/2609.37267)
+- [ChronosBench](https://arxiv.org/abs/2601.09382)
+- [ProEvent](https://arxiv.org/abs/2607.17701)
+- [ProactBench](https://arxiv.org/abs/2605.09228)
+- [Horvitz 等，Attention-Sensitive Alerting](https://arxiv.org/abs/1301.6707)
+- [Awesome Proactive Agent 的基准清单](https://github.com/LowEntropyAI/awesome-proactive-agent/blob/main/BENCHMARKS.md)
+
+## 附录 C　术语
+
+实施时并入 `CONTEXT.md` 的 **proactive-chat** 一节。
+
+| 术语 | 含义 |
+|---|---|
+| **Silence episode**（沉默期） | 从用户最后一条消息开始、直到用户再次发言的区间。`resume` 的计数与退避以它为单位 |
+| **Clock**（时钟） | 三个各自独立的时间戳：`lastUserMessageAt`、`lastAgentReplyAt`、`lastOutreachAt`。只有 `utility` 策略区分它们 |
+| **Digest**（摘要） | 一段对话收束后的一次 LLM 调用，产出开环、候选与反应标签。在 tick 之外运行 |
+| **Open loop**（开环） | 对话中留下未了结的事项：承诺、未决问题、计划、待用户回复 |
+| **Candidate**（候选） | 一条带意图、依据、时效的外联提案 |
+| **Intent**（意图） | 外联的类型，决定阈值、配额与时效 |
+| **Reciprocity**（互惠） | 用户对外联的回应在会话上的累积，驱动沉默阈值的自适应与静音 |
+| **Receptivity / 时刻质量** | 某一时刻适合打扰的程度，由时窗、节律、活跃度、发送余量相乘 |
+| **Lookahead**（前瞻） | 发送前对近未来时刻质量的比较，"等待"由此成为一等动作 |
+| **Shadow**（影子） | 只记录、不发送的策略运行方式 |
+| **Dormant session**（休眠会话） | 已从快照恢复、但尚未被 hermes 重建的会话 |
+| **Echo**（回声） | 由本插件触发的回合经 hook 回流到 sidecar 的事件 |

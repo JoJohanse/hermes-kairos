@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_PROACTIVE_CHAT } from './config.js';
+import { timeOfDayLabel } from './context.js';
 import {
   decide,
   evaluateGuardrails,
   isWithinQuietHours,
+  minutesOfDay,
   parseClockToMinutes,
   silenceFactorFor,
   timeFitnessAt,
@@ -231,5 +233,78 @@ describe('clock helpers', () => {
   it('returns zero fitness outside every configured window', () => {
     expect(timeFitnessAt(at(3, 0), DEFAULT_TIME_WINDOWS)).toBe(0);
     expect(timeFitnessAt(at(8, 0), DEFAULT_TIME_WINDOWS)).toBeCloseTo(1);
+  });
+});
+
+// Every instant below is fixed in UTC and read in a named zone, so these hold
+// whatever clock the test machine itself runs on.
+describe('user time zone', () => {
+  const SHANGHAI = 'Asia/Shanghai'; // UTC+8, no DST
+  const NEW_YORK = 'America/New_York';
+
+  it('reads the clock in a named zone, and the server clock when none is given', () => {
+    const instant = Date.UTC(2026, 0, 15, 16, 10); // already the next day in Shanghai
+
+    expect(minutesOfDay(instant, 'UTC')).toBe(16 * 60 + 10);
+    expect(minutesOfDay(instant, SHANGHAI)).toBe(10);
+    expect(minutesOfDay(instant, NEW_YORK)).toBe(11 * 60 + 10);
+    expect(minutesOfDay(instant, '')).toBe(minutesOfDay(instant));
+    expect(minutesOfDay(instant)).toBe(
+      new Date(instant).getHours() * 60 + new Date(instant).getMinutes(),
+    );
+  });
+
+  it('follows daylight-saving time by rule, not by a fixed offset', () => {
+    const julyNoon = Date.UTC(2026, 6, 1, 12, 0); // EDT, UTC-4
+    const januaryNoon = Date.UTC(2026, 0, 15, 12, 0); // EST, UTC-5
+
+    expect(minutesOfDay(julyNoon, NEW_YORK)).toBe(8 * 60);
+    expect(minutesOfDay(januaryNoon, NEW_YORK)).toBe(7 * 60);
+  });
+
+  it('applies quiet hours in the user zone', () => {
+    const quiet = { start: '23:30', end: '07:00' };
+    const shanghaiLateEvening = Date.UTC(2026, 0, 15, 15, 29); // 23:29 in Shanghai
+    const shanghaiPastMidnight = Date.UTC(2026, 0, 15, 16, 10); // 00:10 the next day
+
+    expect(isWithinQuietHours(shanghaiLateEvening, quiet, SHANGHAI)).toBe(false);
+    expect(isWithinQuietHours(shanghaiPastMidnight, quiet, SHANGHAI)).toBe(true);
+    // The same instants are mid-afternoon on the UTC clock.
+    expect(isWithinQuietHours(shanghaiLateEvening, quiet, 'UTC')).toBe(false);
+    expect(isWithinQuietHours(shanghaiPastMidnight, quiet, 'UTC')).toBe(false);
+  });
+
+  it('applies the time windows in the user zone', () => {
+    const shanghaiPastMidnight = Date.UTC(2026, 0, 15, 16, 10); // 00:10 the next day
+    const shanghaiEvening = Date.UTC(2026, 0, 15, 10, 30); // 18:30
+
+    expect(timeFitnessAt(shanghaiPastMidnight, DEFAULT_TIME_WINDOWS, SHANGHAI)).toBe(0);
+    expect(timeFitnessAt(shanghaiPastMidnight, DEFAULT_TIME_WINDOWS, 'UTC')).toBeCloseTo(0.7);
+    expect(timeFitnessAt(shanghaiEvening, DEFAULT_TIME_WINDOWS, SHANGHAI)).toBeCloseTo(1);
+  });
+
+  it('lets decide() veto on the quiet hours of the user zone', () => {
+    const shanghaiPastMidnight = Date.UTC(2026, 0, 15, 16, 10); // 00:10 the next day
+    const input = (timeZone?: string): DecisionInput =>
+      makeInput({
+        now: shanghaiPastMidnight,
+        lastMessageAt: shanghaiPastMidnight - 7 * HOUR_MS,
+        ...(timeZone === undefined ? {} : { timeZone }),
+      });
+
+    expect(decide(input(SHANGHAI)).veto).toBe('quiet_hours');
+    expect(decide(input('UTC')).veto).toBeNull();
+  });
+
+  it('labels the time of day in the named zone', () => {
+    const shanghaiPastMidnight = Date.UTC(2026, 0, 15, 16, 10); // 00:10 the next day
+
+    expect(timeOfDayLabel(shanghaiPastMidnight, SHANGHAI)).toBe('late night');
+    expect(timeOfDayLabel(shanghaiPastMidnight, 'UTC')).toBe('afternoon');
+    expect(timeOfDayLabel(shanghaiPastMidnight, '')).toBe(timeOfDayLabel(shanghaiPastMidnight));
+  });
+
+  it('rejects an unknown zone name loudly, the resolver having screened it', () => {
+    expect(() => minutesOfDay(Date.now(), 'Mars/Olympus_Mons')).toThrow(RangeError);
   });
 });

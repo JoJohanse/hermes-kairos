@@ -8,6 +8,11 @@ import { HermesRuntime } from '../core/runtime.js';
 import type { DecisionBreakdown } from '../builtins/proactive-chat/types.js';
 import { MockProvider } from '../llm/mock.js';
 import {
+  OUTREACH_MARKER_PREFIX,
+  OUTREACH_MARKER_WINDOW_MS,
+  OutreachMarkerLog,
+} from './echo-guard.js';
+import {
   BRIDGE_SHUTDOWN_SIGNALS,
   BridgeArgvError,
   createBridgeServer,
@@ -97,6 +102,8 @@ describe('hermes-bridge HTTP entry', () => {
   function setup(options: {
     config?: Partial<HermesBridgeConfig>;
     runOnce?: () => Promise<void>;
+    /** Shared outreach-marker log (the echo guard's inbound check). */
+    markers?: OutreachMarkerLog;
   } = {}): {
     bridge: ReturnType<typeof createBridgeServer>;
     runtime: HermesRuntime;
@@ -114,6 +121,7 @@ describe('hermes-bridge HTTP entry', () => {
       fetchImpl: fake.fetch,
       logger,
       now: () => Date.now(),
+      ...(options.markers === undefined ? {} : { markers: options.markers }),
     });
     return { bridge, runtime, fake, warnings };
   }
@@ -228,7 +236,10 @@ describe('hermes-bridge HTTP entry', () => {
   });
 
   it('POSTs an inject callback when proactive:delegate fires', async () => {
-    const { bridge, runtime, fake } = setup({ config: { token: 'tok' } });
+    const { bridge, runtime, fake } = setup({
+      config: { token: 'tok' },
+      markers: new OutreachMarkerLog({ newMarker: () => 'a1b2c3d4' }),
+    });
 
     runtime.eventBus.emit('proactive:delegate', {
       sessionId: 's1',
@@ -243,11 +254,15 @@ describe('hermes-bridge HTTP entry', () => {
     expect(fake.calls[0]?.url).toBe('http://callback.test/speak');
     expect(fake.calls[0]?.init.method).toBe('POST');
     expect(fake.calls[0]?.init.headers['authorization']).toBe('Bearer tok');
+    // The directive is stamped with a marker line, and the marker rides along as
+    // a field: the host runs the directive as a user turn, and this is what lets
+    // both lanes recognise that turn's echo (design doc §6.1.3).
     expect(JSON.parse(fake.calls[0]?.init.body ?? '')).toEqual({
       kind: 'inject',
       sessionId: 's1',
-      directive: 'Reach out now',
+      directive: '[kairos-proactive:a1b2c3d4]\nReach out now',
       score: 0.72,
+      marker: 'a1b2c3d4',
     });
 
     await bridge.close();
@@ -304,6 +319,144 @@ describe('hermes-bridge HTTP entry', () => {
     expect(runOnce).toHaveBeenCalledTimes(1);
 
     await bridge.close();
+  });
+});
+
+describe('inbound echo guard (self-echo, sidecar side)', () => {
+  let clock: number;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    clock = new Date(2026, 0, 15, 18, 0, 0).getTime();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  interface Guard {
+    bridge: ReturnType<typeof createBridgeServer>;
+    runtime: HermesRuntime;
+    fake: FakeFetch;
+    markers: OutreachMarkerLog;
+  }
+
+  /** A bridge whose callback path and inbound route share one marker log (as `bootBridge` wires them). */
+  function setupGuard(): Guard {
+    const runtime = new HermesRuntime({ config: RUNTIME_CONFIG, llm: new MockProvider() });
+    const fake = new FakeFetch();
+    const { logger } = collectingLogger();
+    const markers = new OutreachMarkerLog({ now: () => clock, newMarker: () => 'a1b2c3d4' });
+    const bridge = createBridgeServer({
+      runtime,
+      plugin: { runOnce: async () => {} },
+      config: bridgeConfig(),
+      fetchImpl: fake.fetch,
+      logger,
+      now: () => clock,
+      markers,
+    });
+    return { bridge, runtime, fake, markers };
+  }
+
+  function postEvent(
+    guard: Guard,
+    body: unknown,
+  ): Promise<{ status: number; body: unknown }> {
+    return guard.bridge.handleRequest(
+      request({
+        method: 'POST',
+        url: '/events',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    );
+  }
+
+  /** Deliver one directive through the callback; returns what was POSTed. */
+  async function deliver(guard: Guard): Promise<{ directive: string; marker: string }> {
+    guard.runtime.eventBus.emit('proactive:delegate', {
+      sessionId: 's1',
+      directive: 'Reach out now',
+      score: 0.7,
+      breakdown: breakdown(),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    return JSON.parse(guard.fake.calls[0]?.init.body ?? '{}') as { directive: string; marker: string };
+  }
+
+  it('drops the user-message the host echoes for our own injected directive', async () => {
+    const guard = setupGuard();
+    const sent = await deliver(guard);
+
+    const echoed = await postEvent(guard, { type: 'user-message', sessionId: 's1', content: sent.directive });
+
+    // Acknowledged like any other event — a non-2xx would trip the plugin's
+    // forwarding latch — but it never reaches the session store, not even as a
+    // freshly created session.
+    expect(echoed).toEqual({ status: 202, body: { ok: true, dropped: 'echo' } });
+    expect(guard.runtime.sessions.get('s1')).toBeUndefined();
+
+    // The blank activity marker the host sends when that turn ends still gets through.
+    const ended = await postEvent(guard, { type: 'agent-message', sessionId: 's1', content: '' });
+    expect(ended.status).toBe(202);
+    expect(guard.runtime.sessions.get('s1')?.messages.map((message) => message.role)).toEqual(['agent']);
+
+    await guard.bridge.close();
+  });
+
+  it('accepts a real user message, even one quoting a directive issued for another session', async () => {
+    const guard = setupGuard();
+    const sent = await deliver(guard);
+
+    const otherSession = await postEvent(guard, { type: 'user-message', sessionId: 's2', content: sent.directive });
+    const plain = await postEvent(guard, { type: 'user-message', sessionId: 's1', content: 'thanks, still here!' });
+
+    expect(otherSession).toEqual({ status: 202, body: { ok: true } });
+    expect(plain).toEqual({ status: 202, body: { ok: true } });
+    expect(guard.runtime.sessions.get('s1')?.messages.map((message) => message.content)).toEqual([
+      'thanks, still here!',
+    ]);
+    expect(guard.runtime.sessions.get('s2')?.messages).toHaveLength(1);
+
+    await guard.bridge.close();
+  });
+
+  it('accepts the echo once the marker window has passed', async () => {
+    const guard = setupGuard();
+    const sent = await deliver(guard);
+
+    clock += OUTREACH_MARKER_WINDOW_MS + 1;
+    const late = await postEvent(guard, { type: 'user-message', sessionId: 's1', content: sent.directive });
+
+    // The defence is bounded: after the window the text is treated as the user's own.
+    expect(late).toEqual({ status: 202, body: { ok: true } });
+    expect(guard.runtime.sessions.get('s1')?.messages).toHaveLength(1);
+
+    await guard.bridge.close();
+  });
+
+  it('never stamps or tracks a verbatim send', async () => {
+    const guard = setupGuard();
+    guard.runtime.eventBus.emit('proactive:thought', {
+      sessionId: 's1',
+      content: 'long time!',
+      score: 0.8,
+      breakdown: breakdown(),
+      stimuli: [],
+      timestamp: clock,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(JSON.parse(guard.fake.calls[0]?.init.body ?? '{}')).toEqual({
+      kind: 'send',
+      sessionId: 's1',
+      content: 'long time!',
+      score: 0.8,
+    });
+    expect(guard.markers.contains('s1', 'long time!')).toBe(false);
+
+    await guard.bridge.close();
   });
 });
 
@@ -433,6 +586,8 @@ interface ContractPayload {
   required: string[];
   optional: string[];
   fieldTypes: Record<string, string>;
+  /** Present on `speakPayloads.inject`: documents the self-echo marker. */
+  marker?: { directiveFirstLinePrefix: string };
 }
 
 interface ContractShape {
@@ -595,7 +750,7 @@ describe('sidecar HTTP hardening + contract (F3/F8/F10)', () => {
 
   it('matches the golden contract fixture: auth rule + argv + caps metadata', async () => {
     const contract = loadContract();
-    expect(contract.version).toBe(1);
+    expect(contract.version).toBe(2);
     expect(contract.transport.contentType).toBe('application/json');
     expect(contract.transport.contentTypeHeader).toBe('content-type');
     expect(contract.transport.maxBodyBytes).toBe(MAX_BODY_BYTES);
@@ -696,6 +851,15 @@ describe('sidecar HTTP hardening + contract (F3/F8/F10)', () => {
         [...spec.required, ...spec.optional].sort(),
       );
     }
+
+    // The inject callback carries the outreach marker the contract documents, as
+    // a field and as the directive's first line.
+    const inject = byKind.get('inject') as Record<string, unknown>;
+    const marker = String(inject['marker']);
+    expect(contract.speakPayloads.inject.optional).toContain('marker');
+    expect(contract.speakPayloads.inject.marker?.directiveFirstLinePrefix).toBe(OUTREACH_MARKER_PREFIX);
+    expect(String(inject['directive']).split('\n')[0]).toBe(`${OUTREACH_MARKER_PREFIX}${marker}]`);
+    expect(marker).toMatch(/^[0-9a-f]{8}$/);
 
     // `/events` accepts the documented inbound shape (optional `ts` omitted).
     const eventResponse = await fetch(`${base}${contract.routes.events.path}`, {

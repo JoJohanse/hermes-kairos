@@ -25,7 +25,7 @@ CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
 
 def test_contract_fixture_shape():
-    assert CONTRACT["version"] == 1
+    assert CONTRACT["version"] == 2
     for section in ("transport", "auth", "routes", "nonce", "sidecarArgv", "speakPayloads", "eventPayloads", "pidfile"):
         assert section in CONTRACT
 
@@ -100,6 +100,29 @@ def test_speak_payload_kinds_match_fixture():
     for kind, spec in CONTRACT["speakPayloads"].items():
         assert spec["kind"] == kind
         assert "sessionId" in spec["required"]
+
+
+def test_speak_inject_marker_matches_fixture():
+    """The callback's ``marker`` is what the echo guard keys on: a directive headed
+    by the documented line, injected for a session, makes that session's echo."""
+    inject = CONTRACT["speakPayloads"]["inject"]
+    assert "marker" in inject["optional"]
+    assert inject["fieldTypes"]["marker"] == "string"
+    prefix = inject["marker"]["directiveFirstLinePrefix"]
+
+    bridge.clear_injections()
+    directive = f"{prefix}ab12cd34]\nReach out to the user now"
+    server = bridge.CallbackServer(
+        port=0, on_inject=lambda content, session: True, on_send=lambda content, session: True,
+        log=lambda _m: None,
+    )
+    status, body = server.dispatch(
+        bridge.SPEAK_ROUTE, {"Content-Type": "application/json"},
+        json.dumps({"kind": "inject", "sessionId": "s", "directive": directive, "marker": "ab12cd34"}).encode(),
+    )
+    assert status == 200 and body["injected"] is True
+    assert bridge.is_echo("s", directive) is True
+    bridge.clear_injections()
 
 
 def test_event_payload_schema_matches_build_event():

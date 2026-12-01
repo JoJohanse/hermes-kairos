@@ -21,7 +21,7 @@ const RESOLVED_DEFAULTS = {
     noSendAfterActivityMinutes: 5,
     quietHours: { start: '23:30', end: '07:00' },
     timeWindows: [...DEFAULT_TIME_WINDOWS],
-    gate: { mode: 'score', jevThreshold: 0.6 },
+    gate: { mode: 'score', jevThreshold: 0.6, minIntervalMinutes: 15 },
   },
   emotion: {
     decayRatePerHour: 0.1,
@@ -37,6 +37,7 @@ const RESOLVED_DEFAULTS = {
   persistence: { enabled: true, saveIntervalTicks: 20 },
   delivery: { mode: 'self' },
   outcomes: { engagementWindowHours: 24 },
+  timezone: { user: '' },
 };
 
 /** Collect warnings instead of letting them reach the console. */
@@ -258,7 +259,9 @@ describe('resolveProactiveChatConfig', () => {
           cooldownMinutes: 15,
           noSendAfterActivityMinutes: 4,
           quietHours: { start: '22:00', end: '06:30' },
+          gate: { mode: 'llm', jevThreshold: 0.55, minIntervalMinutes: 10 },
         },
+        timezone: { user: 'Asia/Shanghai' },
         emotion: {
           decayRatePerHour: 0.2,
           socialNeedGrowthPerHour: 0.1,
@@ -277,6 +280,8 @@ describe('resolveProactiveChatConfig', () => {
 
     expect(warnings).toEqual([]);
     expect(resolved.heartbeat.intervalMs).toBe(45_000);
+    expect(resolved.decision.gate).toEqual({ mode: 'llm', jevThreshold: 0.55, minIntervalMinutes: 10 });
+    expect(resolved.timezone).toEqual({ user: 'Asia/Shanghai' });
     expect(resolved.persistence).toEqual({ enabled: false, saveIntervalTicks: 5 });
   });
 
@@ -297,6 +302,7 @@ describe('resolveProactiveChatConfig', () => {
     expect(resolved.decision.gate).toEqual({
       mode: 'score',
       jevThreshold: 0.6,
+      minIntervalMinutes: 15,
     });
     expect(warnings).toEqual([]);
   });
@@ -304,14 +310,57 @@ describe('resolveProactiveChatConfig', () => {
   it('resolves a valid decision.gate section with no warnings', () => {
     const { warnings, onWarn } = collector();
     const resolved = resolveProactiveChatConfig(
-      { decision: { gate: { mode: 'jev', jevThreshold: 0.8 } } },
+      { decision: { gate: { mode: 'jev', jevThreshold: 0.8, minIntervalMinutes: 5 } } },
       { onWarn },
     );
     expect(resolved.decision.gate).toEqual({
       mode: 'jev',
       jevThreshold: 0.8,
+      minIntervalMinutes: 5,
     });
     expect(warnings).toEqual([]);
+  });
+
+  it('accepts a zero decision.gate.minIntervalMinutes (ask on every eligible tick) without warnings', () => {
+    const { warnings, onWarn } = collector();
+    const resolved = resolveProactiveChatConfig(
+      { decision: { gate: { mode: 'llm', minIntervalMinutes: 0 } } },
+      { onWarn },
+    );
+    expect(resolved.decision.gate.minIntervalMinutes).toBe(0);
+    expect(warnings).toEqual([]);
+  });
+
+  it('warns on a negative or non-numeric decision.gate.minIntervalMinutes and falls back to the default', () => {
+    for (const value of [-5, 'soon', Number.NaN]) {
+      const { warnings, onWarn } = collector();
+      const resolved = resolveProactiveChatConfig(
+        { decision: { gate: { mode: 'llm', minIntervalMinutes: value } } },
+        { onWarn },
+      );
+      expect(resolved.decision.gate.minIntervalMinutes).toBe(15);
+      expect(warnings.map((warning) => warning.field)).toEqual([
+        'decision.gate.minIntervalMinutes',
+      ]);
+    }
+  });
+
+  it('resolves a known timezone.user, and the empty string, without warnings', () => {
+    for (const user of ['Asia/Shanghai', 'America/New_York', 'UTC', '']) {
+      const { warnings, onWarn } = collector();
+      const resolved = resolveProactiveChatConfig({ timezone: { user } }, { onWarn });
+      expect(resolved.timezone).toEqual({ user });
+      expect(warnings).toEqual([]);
+    }
+  });
+
+  it('warns on an unknown or wrong-typed timezone.user and keeps the server clock', () => {
+    for (const user of ['Mars/Olympus_Mons', 42, null]) {
+      const { warnings, onWarn } = collector();
+      const resolved = resolveProactiveChatConfig({ timezone: { user } }, { onWarn });
+      expect(resolved.timezone).toEqual({ user: '' });
+      expect(warnings.map((warning) => warning.field)).toEqual(['timezone.user']);
+    }
   });
 
   it('warns on an invalid gate mode/threshold and falls back to defaults', () => {
@@ -323,6 +372,7 @@ describe('resolveProactiveChatConfig', () => {
     expect(resolved.decision.gate).toEqual({
       mode: 'score',
       jevThreshold: 0.6,
+      minIntervalMinutes: 15,
     });
     expect(warnings.map((warning) => warning.field)).toEqual([
       'decision.gate.mode',
@@ -346,7 +396,7 @@ describe('resolveProactiveChatConfig', () => {
       { decision: { gate: { mode: 'llm', jevThreshold: 0.5 } } },
       { onWarn },
     );
-    expect(resolved.decision.gate).toEqual({ mode: 'llm', jevThreshold: 0.5 });
+    expect(resolved.decision.gate).toEqual({ mode: 'llm', jevThreshold: 0.5, minIntervalMinutes: 15 });
     expect(warnings).toEqual([]);
   });
 

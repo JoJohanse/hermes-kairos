@@ -8,6 +8,7 @@
 
 import type { SessionManager } from '../../core/session-manager.js';
 import type { Message } from '../../core/types.js';
+import { minutesOfDay } from './decision.js';
 import type { EmotionState } from './types.js';
 
 /** Everything the thought engine serializes into the LLM prompt. */
@@ -30,6 +31,8 @@ export interface ContextBundleOptions {
   historyTailMessages?: number;
   /** Number of recent proactive messages to include. Defaults to `3`. */
   recentProactiveLimit?: number;
+  /** IANA zone the time-of-day label is read in. Omit for the server's own clock. */
+  timeZone?: string;
 }
 
 /** Default number of transcript messages fed to the model. */
@@ -37,9 +40,9 @@ export const DEFAULT_HISTORY_TAIL_MESSAGES = 20;
 /** Default number of prior proactive messages fed to the model. */
 export const DEFAULT_RECENT_PROACTIVE_LIMIT = 3;
 
-/** Coarse local time-of-day label derived from `nowMs`. */
-export function timeOfDayLabel(nowMs: number): string {
-  const hour = new Date(nowMs).getHours();
+/** Coarse time-of-day label for `nowMs`, in `timeZone` when given (else local). */
+export function timeOfDayLabel(nowMs: number, timeZone?: string): string {
+  const hour = minutesOfDay(nowMs, timeZone) / 60;
   if (hour < 5) return 'late night';
   if (hour < 9) return 'early morning';
   if (hour < 12) return 'morning';
@@ -75,6 +78,6 @@ export function buildContextBundle(
     stimuli: tailMessages.map((message) => message.id),
     recentProactive: recentProactive.slice(-Math.max(0, proactiveLimit)),
     emotion,
-    timeOfDay: timeOfDayLabel(now),
+    timeOfDay: timeOfDayLabel(now, options.timeZone),
   };
 }

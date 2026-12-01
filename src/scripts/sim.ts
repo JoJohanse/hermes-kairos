@@ -1,0 +1,413 @@
+/**
+ * Baseline simulation for the proactive-chat heartbeat (design doc §3.1, §7.3).
+ *
+ * Drives the real {@link Heartbeat} — guardrails, score, HOLD queue, gate memo —
+ * with an injected clock and in-memory stores, one tick per heartbeat interval,
+ * through a week of scripted user behaviour. No runtime is booted and nothing
+ * touches disk: the LLM is a stub, and the host's part (hermes marking activity
+ * after each turn) is scripted too.
+ *
+ * Each scenario carries the numbers it produced when it was written down. A
+ * change to the decision code that moves them fails the suite, so a drift in send
+ * pacing or in gate call volume is caught before it reaches a deployment. Run
+ * with `npm run sim`; the exit code is 1 on a mismatch.
+ *
+ * Every clock is pinned to UTC through `timezone.user`, so the numbers hold on
+ * any machine.
+ */
+
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import type { Message, Session } from '../core/types.js';
+import {
+  applyUserMessageCoupling,
+  EmotionStore,
+} from '../builtins/proactive-chat/emotion.js';
+import { Heartbeat } from '../builtins/proactive-chat/heartbeat.js';
+import { DelayedQueue } from '../builtins/proactive-chat/delayed-queue.js';
+import { GATE_SYSTEM_PROMPT } from '../builtins/proactive-chat/prompts.js';
+import { resolveProactiveChatConfig } from '../builtins/proactive-chat/config.js';
+import { SendLog } from '../builtins/proactive-chat/sends.js';
+import type {
+  EmotionState,
+  ProactiveChatResolvedConfig,
+  ProactiveDeliveryMode,
+} from '../builtins/proactive-chat/types.js';
+
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/** What the scripted LLM answers when the gate asks. */
+export type SimGateAnswer = 'defer' | 'silent';
+
+/** How one simulation is driven. */
+export interface SimOptions {
+  days: number;
+  /** One `tick` per interval, as the scheduler would fire it. */
+  intervalMs: number;
+  deliveryMode: ProactiveDeliveryMode;
+  /**
+   * The host's blank activity marker, arriving this long after each outreach
+   * (hermes fires `on_session_end` once the turn ends). Refreshes the session's
+   * last-activity time without coupling emotion.
+   */
+  activityEchoMs?: number;
+  /** The user replies this long after every outreach. */
+  replyAfterOutreachMs?: number;
+  /** Further user messages, as offsets from the first one. */
+  replyOffsetsMs?: number[];
+  /** Gate mode: off (plain `score`), or `llm` answering one fixed verdict. */
+  gate?: SimGateAnswer;
+  /** Extra raw config slice, merged over the scenario's defaults. */
+  configOverrides?: Record<string, unknown>;
+}
+
+/** What a simulation produced. */
+export interface SimResult {
+  sends: number;
+  /** Every send as `Day HH:MM` (UTC). */
+  sendTimes: string[];
+  firstSend: string | undefined;
+  /** Gate judgments actually made (calls to the gate). */
+  gateCalls: number;
+  /** Every LLM call of any kind. */
+  llmCalls: number;
+  heldEvents: number;
+  maxQueue: number;
+}
+
+/** The numbers a scenario must reproduce. */
+export interface SimExpectation {
+  sends: number;
+  firstSend?: string;
+  /** Exact gate call count, when the count is what the scenario is about. */
+  gateCalls?: number;
+  /** Ceiling on gate calls per day. */
+  gateCallsPerDayMax?: number;
+}
+
+/** A named, scripted week. */
+export interface SimScenario {
+  id: string;
+  description: string;
+  /** When the user last spoke before the silence (ms since epoch, UTC). */
+  startAt: number;
+  options: SimOptions;
+  expected: SimExpectation;
+}
+
+function monday(hour: number, minute = 0): number {
+  // 2026-11-02 is a Monday.
+  return Date.UTC(2026, 10, 2, hour, minute, 0);
+}
+
+function timestamp(at: number): string {
+  const date = new Date(at);
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${WEEKDAYS[date.getUTCDay()]} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}`;
+}
+
+/**
+ * Run one scripted simulation through the real pipeline and return what it did.
+ * Deterministic: the clock only moves when the loop advances it.
+ */
+export async function runSimulation(startAt: number, options: SimOptions): Promise<SimResult> {
+  let now = startAt;
+  const config = resolveProactiveChatConfig({
+    timezone: { user: 'UTC' },
+    heartbeat: { intervalMs: options.intervalMs },
+    delivery: { mode: options.deliveryMode },
+    ...(options.gate === undefined
+      ? {}
+      : { decision: { gate: { mode: 'llm', jevThreshold: 0.4 } } }),
+    ...options.configOverrides,
+  }) as ProactiveChatResolvedConfig;
+
+  const emotion = new EmotionStore({ now: () => now, config: config.emotion });
+  const queue = new DelayedQueue({
+    now: () => now,
+    maxSize: config.delayedQueue.maxSize,
+    maxAgeHours: config.delayedQueue.maxAgeHours,
+  });
+  const sends = new SendLog();
+  // The one session every scenario follows. Only `tick` reads it.
+  const session: Session = {
+    id: 'sim',
+    createdAt: startAt,
+    lastActivityAt: startAt,
+    messages: [],
+    metadata: {},
+  };
+  const result: SimResult = {
+    sends: 0,
+    sendTimes: [],
+    firstSend: undefined,
+    gateCalls: 0,
+    llmCalls: 0,
+    heldEvents: 0,
+    maxQueue: 0,
+  };
+  /** Scheduled host activity markers and user replies, as absolute times. */
+  const echoes: number[] = [];
+  const replies: number[] = [...(options.replyOffsetsMs ?? [])].map((offset) => startAt + offset);
+
+  /** The kernel's user-message path: append, then the plugin's emotion coupling. */
+  const userMessage = (at: number): void => {
+    session.messages.push({ id: `u${at}`, sessionId: 'sim', role: 'user', content: 'hi', timestamp: at });    session.lastActivityAt = at;
+    emotion.set(
+      session.id,
+      applyUserMessageCoupling(emotion.get(session.id, at), {
+        userMessageArousalBump: config.emotion.userMessageArousalBump,
+        interactionSocialNeedReset: config.emotion.interactionSocialNeedReset,
+      }),
+    );
+  };
+  userMessage(startAt);
+
+  const heartbeat = new Heartbeat({
+    config,
+    now: () => now,
+    emotion,
+    queue,
+    sends: {
+      recent: (sessionId, atMs) => sends.recent(sessionId, atMs),
+      record: (sessionId, atMs) => sends.record(sessionId, atMs),
+    },
+    llm: {
+      complete: async (request) => {
+        result.llmCalls += 1;
+        if (request.system === GATE_SYSTEM_PROMPT) {
+          result.gateCalls += 1;
+          const answer =
+            options.gate === 'silent'
+              ? { choice: 'silent', pInitiate: 0.2 }
+              : { choice: 'defer', pInitiate: 0.3 };
+          return { content: JSON.stringify(answer) };
+        }
+        return { content: 'Hey, thinking of you!' };
+      },
+    },
+    bundle: () => ({
+      sessionId: session.id,
+      tailMessages: session.messages.slice(-20),
+      stimuli: [],
+      recentProactive: [],
+      emotion: emotion.peek(session.id) as EmotionState,
+      timeOfDay: 'sim',
+    }),
+    send: async (sessionId, content) => {
+      // Mirrors `runtime.send`: the agent message lands and the session's
+      // last-activity time moves with it.
+      const message: Message = { id: `a${now}`, sessionId, role: 'agent', content, timestamp: now };
+      session.messages.push(message);
+      session.lastActivityAt = now;
+      return message;
+    },
+    emit: (topic, payload) => {
+      if (topic === 'proactive:thought' || topic === 'proactive:delegate') {
+        result.sends += 1;
+        result.sendTimes.push(timestamp(now));
+        result.firstSend ??= timestamp(now);
+        if (options.activityEchoMs !== undefined) echoes.push(now + options.activityEchoMs);
+        if (options.replyAfterOutreachMs !== undefined) replies.push(now + options.replyAfterOutreachMs);
+      } else if (topic === 'proactive:held') {
+        result.heldEvents += 1;
+      }
+    },
+    isStopped: () => false,
+  });
+
+  const end = startAt + options.days * DAY;
+  /** The earliest scheduled time that has arrived, or `undefined`. */
+  const due = (list: number[]): number | undefined => {
+    // Lists stay nearly sorted; a full sort per step is cheap at these sizes.
+    list.sort((a, b) => a - b);
+    return list.length > 0 && list[0]! <= now ? list.shift() : undefined;
+  };
+  for (now = startAt; now <= end; now += options.intervalMs) {
+    // Host activity first: it only moves the silence clock.
+    for (let event = due(echoes); event !== undefined; event = due(echoes)) {
+      session.lastActivityAt = event;
+    }
+    for (let event = due(replies); event !== undefined; event = due(replies)) userMessage(event);
+    await heartbeat.tick(session, now);
+    result.maxQueue = Math.max(result.maxQueue, queue.size(session.id));
+  }
+  return result;
+}
+
+/** Every baseline scenario runs a week. */
+const WEEK = 7;
+/** How long after an outreach the host reports that its turn has ended. */
+const ACTIVITY_MARKER = 5 * MINUTE;
+
+const PLAIN_DELEGATE: SimOptions = { days: WEEK, intervalMs: MINUTE, deliveryMode: 'delegate' };
+const DELEGATE_WITH_MARKER: SimOptions = { ...PLAIN_DELEGATE, activityEchoMs: ACTIVITY_MARKER };
+
+/**
+ * The baseline scenarios (design doc §3.1). A–G pin send pacing; G1 and G3 pin
+ * how often the gate is asked — before the gate memo they made 6,626 and
+ * 265,071 calls in this week.
+ */
+export const SIM_SCENARIOS: readonly SimScenario[] = [
+  {
+    id: 'A',
+    description: 'delegate, no host activity marker; user last spoke Mon 09:00, never replies',
+    startAt: monday(9),
+    options: PLAIN_DELEGATE,
+    expected: { sends: 42, firstSend: 'Mon 18:00' },
+  },
+  {
+    id: 'B',
+    description: 'delegate, activity marker after each outreach; Mon 09:00; never replies',
+    startAt: monday(9),
+    options: DELEGATE_WITH_MARKER,
+    expected: { sends: 14, firstSend: 'Mon 18:00' },
+  },
+  {
+    id: 'C',
+    description: 'self mode, the send itself moves the silence clock; Mon 09:00; never replies',
+    startAt: monday(9),
+    options: { ...PLAIN_DELEGATE, deliveryMode: 'self' },
+    expected: { sends: 14, firstSend: 'Mon 18:00' },
+  },
+  {
+    id: 'D',
+    description: 'delegate, no activity marker; user last spoke Mon 20:00, never replies',
+    startAt: monday(20),
+    options: PLAIN_DELEGATE,
+    expected: { sends: 41, firstSend: 'Tue 07:00' },
+  },
+  {
+    id: 'E',
+    description: 'delegate, activity marker after each outreach; Mon 20:00; never replies',
+    startAt: monday(20),
+    options: DELEGATE_WITH_MARKER,
+    expected: { sends: 14, firstSend: 'Tue 07:00' },
+  },
+  {
+    id: 'F',
+    description: 'delegate, activity marker; the user replies 10 min after every outreach',
+    startAt: monday(9),
+    options: { ...DELEGATE_WITH_MARKER, replyAfterOutreachMs: 10 * MINUTE },
+    expected: { sends: 14, firstSend: 'Mon 18:00' },
+  },
+  {
+    id: 'G',
+    description: 'delegate, activity marker; the user ignores everything until day 3',
+    startAt: monday(9),
+    options: { ...DELEGATE_WITH_MARKER, replyOffsetsMs: [3 * DAY] },
+    expected: { sends: 14, firstSend: 'Mon 18:00' },
+  },
+  {
+    id: 'G1',
+    description: 'gate always answers defer; activity marker; 60 s heartbeat',
+    startAt: monday(9),
+    options: { ...DELEGATE_WITH_MARKER, gate: 'defer' },
+    // Roughly one judgment per eligible hour: the state never changes here, so
+    // every call is the memo's hourly re-judge.
+    expected: { sends: 0, gateCalls: 116, gateCallsPerDayMax: 50 },
+  },
+  {
+    id: 'G3',
+    description: 'gate always answers defer; activity marker; 1.5 s heartbeat',
+    startAt: monday(9),
+    options: { ...DELEGATE_WITH_MARKER, gate: 'defer', intervalMs: 1_500 },
+    // The same count as G1: a faster heartbeat no longer means more gate calls.
+    expected: { sends: 0, gateCalls: 116, gateCallsPerDayMax: 50 },
+  },
+];
+
+/** One scenario's outcome against its expectation. */
+export interface SimScenarioResult {
+  scenario: SimScenario;
+  result: SimResult;
+  /** Empty when the scenario reproduced its baseline. */
+  problems: string[];
+}
+
+/** Run every baseline scenario (or the ones named by `ids`). */
+export async function runSimSuite(ids?: readonly string[]): Promise<SimScenarioResult[]> {
+  const results: SimScenarioResult[] = [];
+  for (const scenario of SIM_SCENARIOS) {
+    if (ids !== undefined && ids.length > 0 && !ids.includes(scenario.id)) continue;
+    const result = await runSimulation(scenario.startAt, scenario.options);
+    results.push({ scenario, result, problems: checkScenario(scenario, result) });
+  }
+  return results;
+}
+
+/** How `result` departs from what `scenario` expects; empty when it reproduces it. */
+export function checkScenario(scenario: SimScenario, result: SimResult): string[] {
+  const { expected, options } = scenario;
+  const problems: string[] = [];
+  if (result.sends !== expected.sends) {
+    problems.push(`sends: expected ${expected.sends}, got ${result.sends}`);
+  }
+  if (expected.firstSend !== undefined && result.firstSend !== expected.firstSend) {
+    problems.push(`first send: expected ${expected.firstSend}, got ${result.firstSend ?? 'none'}`);
+  }
+  if (expected.gateCalls !== undefined && result.gateCalls !== expected.gateCalls) {
+    problems.push(`gate calls: expected ${expected.gateCalls}, got ${result.gateCalls}`);
+  }
+  if (
+    expected.gateCallsPerDayMax !== undefined &&
+    result.gateCalls > expected.gateCallsPerDayMax * options.days
+  ) {
+    const perDay = result.gateCalls / options.days;
+    problems.push(
+      `gate calls: ${(perDay).toFixed(1)} a day, over the ceiling of ${expected.gateCallsPerDayMax}`,
+    );
+  }
+  return problems;
+}
+
+/** Render the suite as one line per scenario, mismatches last. */
+export function formatSimReport(results: readonly SimScenarioResult[]): string {
+  const pad = (text: string, width: number): string => text.padEnd(width);
+  const lines = [
+    `${pad('id', 4)}${pad('sends', 7)}${pad('gate calls', 12)}${pad('first send', 12)}scenario`,
+  ];
+  for (const { scenario, result, problems } of results) {
+    const gate = scenario.options.gate === undefined ? '-' : String(result.gateCalls);
+    lines.push(
+      `${pad(scenario.id, 4)}${pad(String(result.sends), 7)}${pad(gate, 12)}` +
+        `${pad(result.firstSend ?? '-', 12)}${scenario.description}`,
+    );
+    for (const problem of problems) lines.push(`     MISMATCH: ${problem}`);
+  }
+  const failed = results.filter((entry) => entry.problems.length > 0).length;
+  lines.push(
+    failed === 0
+      ? `${results.length} scenarios match their baselines.`
+      : `${failed} of ${results.length} scenarios drifted from their baselines.`,
+  );
+  return lines.join('\n');
+}
+
+/** CLI entry: `npm run sim [-- --scenario G1]`. Exit code 1 on any mismatch. */
+export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+  const { values } = parseArgs({
+    args: [...argv],
+    options: { scenario: { type: 'string', multiple: true } },
+    strict: false,
+    allowPositionals: true,
+  });
+  const results = await runSimSuite(
+    typeof values['scenario'] === 'string'
+      ? [values['scenario']]
+      : (values['scenario'] as string[] | undefined),
+  );
+  console.log(formatSimReport(results));
+  return results.some((entry) => entry.problems.length > 0) ? 1 : 0;
+}
+
+const isMain =
+  process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1];
+if (isMain) {
+  void main().then((code) => {
+    process.exitCode = code;
+  });
+}

@@ -32,6 +32,10 @@ should use these names for modules and seams, not invented synonyms.
   directive and an external agent composes/speaks it). The mapping from the
   bridge's `turn`/`verbatim` argv/config values onto these is owned by the
   Bridge boot module.
+- **Echo** — the turn an injected directive triggers, arriving back through the
+  host's `pre_llm_call` as a `user-message`. It is never user activity: both
+  lanes drop it by the directive's **marker** (`[kairos-proactive:<id>]`),
+  which the bridge stamps on every `inject` directive it sends.
 
 ## proactive-chat
 
@@ -44,6 +48,10 @@ should use these names for modules and seams, not invented synonyms.
 - **Decision** — the deterministic gate that bands a session into `generate`
   / `hold` / `skip` from an arithmetic score over emotion, time-of-day
   fitness, silence, and frequency.
+- **Gate memory** — per-session record of the last judgment gate's verdict and
+  the state fingerprint it was made on. While the fingerprint is unchanged the
+  verdict is reused and no call is made; a user message or a delivery retires
+  it.
 - **Emotion state** — per-session `valence`/`arousal`/`socialNeed` in `[0,1]`,
   evolved by wall-clock dynamics and coupled by user messages (arousal bumps,
   social need resets). Calibration is load-bearing; see AGENTS.md.

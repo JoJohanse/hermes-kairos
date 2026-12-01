@@ -28,8 +28,11 @@ what to say.
 | Outbound send path (`ctx.send` → `message:outbound`) | provided by kernel |
 | Delivery modes (`self` / `delegate`, `proactive:delegate`) | done |
 | Gate modes (`score` / `jev` / `llm`) | done |
+| Gate memory (a verdict is reused while the state is unchanged) | done |
 | Outcome feedback stream (`jev-outcomes.jsonl`) | done |
 | Calibration report (`npm run report`) | done |
+| Baseline simulation (`npm run sim`) | done |
+| User time zone (`timezone.user`) | done |
 
 ## Heartbeat pipeline
 
@@ -118,15 +121,17 @@ chat ends at noon → first outreach ~6.25h later at the next 1.0-fitness window
 (18:15); chat ends at 16:00+ → silence carries into the next morning window
 (07:00).
 
-**Factor 2 — repeat sends are gated by the ladder too, but reset-free.** The
-`silenceMs` axis is *time since the session's last message of any role* — the
-plugin's own sends do not reset it. After a first send at 6h silence, the
-session is already in the 0.9 ladder band, so subsequent sends are paced only
-by `cooldownMinutes` and `frequencyLimit` (`1 − sentThisHour / maxPerHour`):
-with defaults (cooldown 30, maxPerHour 2) roughly one send per hour, drifting
-later as fitness drops; with `cooldown 20, maxPerHour 4` the effective pace is
-~20–40min inside a 1.0-fitness window until the hourly cap zeroes
-`frequencyLimit`, then it resumes next hour.
+**Factor 2 — what resets the silence ladder.** The `silenceMs` axis is *time
+since the session's last message of any role*. A delegate directive does not
+touch it, but two things do: in `self` mode the plugin's own send appends an
+agent message (`ctx.send`), and under hermes the host reports each finished
+turn — the outreach's own turn included — as an activity marker. So in a real
+deployment every outreach restarts the ladder and the next one waits for the
+6-hour step again: with defaults two sends a day, at 18:00 and 07:00, whatever
+the user does. Only a delegate delivery with no host marker keeps the session in
+the 0.9 band, where `cooldownMinutes` and `frequencyLimit` (`1 − sentThisHour /
+maxPerHour`) pace repeat sends at about one an hour. `npm run sim` pins both
+shapes as scenarios A and B.
 
 **Factor 3 — user replies reset the emotional clock.** A user message bumps
 arousal and drops `socialNeed` to its reset value (0.1). The score therefore
@@ -144,20 +149,20 @@ dominates); the levers that actually move first-send timing are:
    in-band peak (1–6h silence). Raising it from 0.2 to 0.4 lifts the peak from
    ≈ 0.40 to ≈ 0.45, which together with a lower `sendThreshold` (e.g. 0.45)
    makes 2–6h-silence first sends possible for the first time.
-3. **`decision.maxPerHour` / `cooldownMinutes`** — repeat-send density once
-   the session is in the 0.9 ladder band.
+3. **`decision.maxPerHour` / `cooldownMinutes`** — repeat-send density, but
+   only where the silence ladder is not being reset (see factor 2).
 4. **`decision.maxPerDay`** — the hard daily ceiling; with tight caps the
    plugin front-loads its budget into high-fitness windows and goes silent
    once exhausted.
 
-For reference, one measured 48h trace (chat ends 09:00, no user replies,
-tuned config: `sendThreshold 0.45, maxPerHour 4, maxPerDay 16, cooldown 20`,
-default windows + a 12–14 lunch window at 0.9): first send 15:05 (6.1h
-silence), 11 sends the first day spread across the afternoon and evening
-windows, then 5 sends the next morning after quiet hours lift — 16 total, vs
-8 total under default parameters. Same trace under default parameters:
-first send 18:00 (9h silence), one send per hour through the evening window,
-nothing else until the next morning.
+For reference, `npm run sim` runs the default configuration for a week after a
+Monday 09:00 conversation. With no ladder reset (scenario A) the plugin sends
+42 messages, six a day at 18:00, 19:00, 20:00, 21:00, 07:00 and 08:00. With the
+host marking each turn (scenario B) it sends 14, one at 18:00 and one at 07:00
+each day — and the week is identical whether the user ignores every message or
+answers each one within ten minutes (scenarios F and G). Nothing in this score
+notices what the user does; `docs/proactive-optimization-design.md` describes
+the planned fix.
 
 ### HOLD stubs
 
@@ -192,6 +197,23 @@ Emotion — valence 0.70, arousal 0.80, socialNeed 0.50.
 
 An external agent (the hermes-agent sidecar, see `src/hermes-bridge/`) consumes
 the directive, composes the message in its own turn and speaks it.
+
+#### Self-echo guard (`turn` mode)
+
+Under hermes a delegate directive is injected as a *user* turn, and that turn's
+`pre_llm_call` comes back to the plugin carrying the directive as
+`user_message`. Forwarded, it would read as the user having replied: the
+outreach would be resolved `engaged` within milliseconds, the emotion state
+would reset, and the gate would be shown the plugin's own words as the user's
+last message (measured in `docs/proactive-optimization-design.md` §8.1). The
+bridge therefore stamps every directive it sends with a marker line
+(`[kairos-proactive:<id>]`, `src/hermes-bridge/echo-guard.ts`) and repeats the
+marker in the callback's `marker` field. The plugin remembers it per session and
+drops a `pre_llm_call` quoting it within 120 s; the sidecar independently drops
+a `user-message` quoting a marker it issued for that session within 10 min.
+Either layer alone stops the echo. The directive built here
+(`buildDelegateDirective`) is unchanged and carries no marker outside the
+bridge.
 
 In `delegate` mode the gate, guardrails, HOLD queue and event bookkeeping are
 otherwise unchanged:
@@ -234,6 +256,28 @@ error, malformed answer, unparseable LLM JSON) emits `jev:error` (carrying
 `source: "jev" | "llm"`) and **fails open** to the legacy score banding, so a
 flaky judge never crashes or silences the heartbeat.
 
+#### Gate memory
+
+A verdict is not re-asked for on every tick. The pipeline remembers, per
+session, the state a judgment was made on — the score in 0.05 buckets, the time
+window, the silence band, the held-stub count, the sends this hour — and what it
+decided. While that fingerprint is unchanged the verdict is reused and no call
+is made (`gate-memo.ts`):
+
+- after a user message or a successful delivery the next eligible tick asks
+  afresh, because either event makes an earlier verdict stale;
+- once the fingerprint has changed, the gate is asked again when
+  `decision.gate.minIntervalMinutes` (default 15) has passed since the last
+  attempt, so a score flickering across a bucket edge cannot re-ask every tick;
+- with the fingerprint unchanged, it is asked again after four intervals,
+  because the gate also reads what the fingerprint does not carry (how long the
+  user has been idle, the hour of the day).
+
+A failed attempt counts as an attempt: that tick fails open as before and the
+retry waits for the interval. `minIntervalMinutes: 0` asks on every eligible
+tick. With the default, the silent week of `npm run sim` scenario G1 costs 116
+calls instead of 6,626, and a faster heartbeat no longer multiplies them.
+
 In `llm` mode the gate reuses the plugin's LLM provider: a system prompt frames
 the role (a calibrated attention gate), the user message is the *same* state JSON
 the Jev gate sends plus the instruction to reply with only
@@ -244,11 +288,15 @@ the LLM provider's request timeout (default 30s) — a slow provider can hold a
 tick; the scheduler's overlap guard keeps this bounded.
 
 Completed judgments append one JSONL line to `<storage.dataDir>/jev-audit.jsonl`
-(append-only; never part of the `proactive-chat.json` snapshot; oversized files
-rotate to their last 200 lines on startup and whenever an append crosses the
-threshold). Lines carry `provider` (`jev`/`llm`), `latencyMs`, and `usage` when
-the provider reports it; LLM lines synthesize a Jev-style `answers.gate` so the
-calibration join reads one shape.
+(append-only; never part of the `proactive-chat.json` snapshot; a file that
+passes 4 MiB rotates to its last 2000 lines, on startup and again whenever an
+append crosses the threshold). Lines carry `provider` (`jev`/`llm`),
+`latencyMs`, and `usage` when the provider reports it; LLM lines synthesize a
+Jev-style `answers.gate` so the calibration join reads one shape. A tick that
+reused a verdict and then spent tokens (a thought generation, an emotion
+assessment) appends a line marked `memoHit: true` carrying that usage, so the
+cost table stays complete; the calibration report does not count such a line as
+a judgment.
 
 > Note: up to 200 characters of your last user message are sent to the gate
 > provider (Jev, or your configured LLM in `llm` mode) and persisted in
@@ -326,8 +374,10 @@ would feed its own outreach back into its model of the user's absence).
 
 ### State & timezone
 
-- Quiet hours (and time-of-day fitness windows) are evaluated in the
-  **server-local timezone** via `Date#getHours/getMinutes`.
+- Quiet hours, time-of-day fitness windows and the time-of-day label are read
+  in `timezone.user`, an IANA zone such as `Asia/Shanghai`. When it is empty —
+  the default — they use the **server-local timezone** via
+  `Date#getHours/getMinutes`.
 - Per-session plugin state — emotion, HOLD stubs and send timestamps — is
   persisted (see below), so it survives restarts. Session transcripts remain
   kernel-owned and in-memory.
@@ -415,7 +465,7 @@ to restore.
         "cooldownMinutes": 30,
         "noSendAfterActivityMinutes": 5,
         "quietHours": { "start": "23:30", "end": "07:00" },
-        "gate": { "mode": "score", "jevThreshold": 0.6 }
+        "gate": { "mode": "score", "jevThreshold": 0.6, "minIntervalMinutes": 15 }
       },
       "emotion": {
         "decayRatePerHour": 0.1,
@@ -430,7 +480,8 @@ to restore.
       "persona": { "systemPrompt": "<defaults to prompts.ts>" },
       "persistence": { "enabled": true, "saveIntervalTicks": 20 },
       "delivery": { "mode": "self" },
-      "outcomes": { "engagementWindowHours": 24 }
+      "outcomes": { "engagementWindowHours": 24 },
+      "timezone": { "user": "" }
     }
   },
   "storage": { "dataDir": ".hermes-data" },
@@ -454,7 +505,8 @@ are replaced by defaults and reported through an optional `onWarn` callback
 | `prompts.ts` | Default prompt/persona string constants |
 | `config.ts` | `DEFAULT_PROACTIVE_CHAT` + `resolveProactiveChatConfig`: the plugin owns its config slice |
 | `emotion.ts` | Emotion maths + in-memory store (incl. user-message coupling, pure) |
-| `decision.ts` | Guardrails + scoring + banding (pure) |
+| `decision.ts` | Guardrails + scoring + banding (pure); the zoned clock helpers |
+| `gate-memo.ts` | Per-session memory of the last gate judgment: state fingerprint, interval, reused verdict (pure) |
 | `delegate.ts` | Delegate-mode directive template (pure) |
 | `delayed-queue.ts` | Per-session HOLD stub queue with re-score/expiry/eviction/restore |
 | `jev-audit.ts` | Append-only JSONL audit log for gate judgments (rotating) |
@@ -463,10 +515,10 @@ are replaced by defaults and reported through an optional `onWarn` callback
 | `calibration.ts` | Pure ECE/Brier/reliability join of audit and outcome lines |
 | `context.ts` | `ContextBundle` builder from `SessionManager` |
 | `thought-engine.ts` | Prompt construction, `SKIP` parsing, candidate creation |
-| `heartbeat.ts` | One session tick: vetoes → assessment → decision → hold/promote/deliver |
+| `heartbeat.ts` | One session tick: vetoes → assessment → decision → gate (through its memory) → hold/promote/deliver |
 | `index.ts` | `ProactiveChatPlugin`: lifecycle, config resolution, message coupling, scheduler + reentrancy guard, persistence, wiring |
 
-Deterministic modules (`decision`, `emotion`, `delayed-queue`) never import
+Deterministic modules (`decision`, `emotion`, `delayed-queue`, `gate-memo`) never import
 runtime singletons — all state and clocks are passed in.
 
 ## Wiring notes

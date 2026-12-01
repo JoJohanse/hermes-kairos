@@ -1,4 +1,5 @@
 import { readFileSync, rmSync, existsSync } from 'node:fs';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -13,6 +14,7 @@ import {
   type BridgeBootProcess,
   type BridgeFetch,
 } from './main.js';
+import { OUTREACH_MARKER_PREFIX, OutreachMarkerLog } from './echo-guard.js';
 import { pidFilePath, type PidFileFs } from './pidfile.js';
 
 /** `loadConfig` with no file and no env, so tests are hermetic. */
@@ -88,6 +90,19 @@ function recordingLogger(): {
 }
 
 const okFetch: BridgeFetch = async () => ({ ok: true, status: 200 });
+
+/** A TCP port nothing is listening on right now (for tests that talk to the booted server). */
+function freePort(): Promise<number> {
+  return new Promise((resolvePort, rejectPort) => {
+    const probe = createNetServer();
+    probe.once('error', rejectPort);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      probe.close(() => resolvePort(port));
+    });
+  });
+}
 
 describe('bootBridge', () => {
   const dataDirs: string[] = [];
@@ -213,6 +228,62 @@ describe('bootBridge', () => {
     expect(lines.some((line) => line.message.includes('failed to bind'))).toBe(true);
     await first.stop();
   });
+
+  it('shares one marker log across delivery and inbound events, so our own echoed directive is dropped', async () => {
+    // Any wall-clock time qualifies for a send, so the test cannot go quiet at night.
+    const config = trackDataDir(bootConfig({ deliveryMode: 'turn', port: await freePort() }));
+    config.plugins.proactiveChat = {
+      decision: {
+        sendThreshold: 0.05,
+        holdThreshold: 0.01,
+        noSendAfterActivityMinutes: 0,
+        cooldownMinutes: 30,
+        quietHours: { start: '00:00', end: '00:00' },
+        timeWindows: [{ startMinute: 0, endMinute: 1440, fitness: 1 }],
+      },
+    };
+    const posted: string[] = [];
+    const handle = await bootBridge({
+      config,
+      llm: new MockProvider(),
+      fetchImpl: async (_url, init) => {
+        posted.push(init.body);
+        return { ok: true, status: 200 };
+      },
+      logger: recordingLogger().logger,
+      pidFs: new MemoryPidFs(),
+      process: new FakeBootProcess(),
+    });
+    const session = handle.runtime.sessions.create();
+    handle.runtime.sessions.appendMessage(session.id, 'user', 'hi');
+
+    await handle.plugin.runOnce();
+
+    // The outreach left through the delivery handler: stamped, with the marker alongside.
+    expect(posted).toHaveLength(1);
+    const callback = JSON.parse(posted[0] ?? '{}') as { directive: string; marker: string };
+    expect(callback.directive.split('\n')[0]).toBe(`${OUTREACH_MARKER_PREFIX}${callback.marker}]`);
+
+    // The host then echoes that directive back as a user turn — over the real socket.
+    const events = `http://127.0.0.1:${config.hermesBridge.port}/events`;
+    const post = (body: unknown): Promise<Response> =>
+      fetch(events, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+    const echoed = await post({ type: 'user-message', sessionId: session.id, content: callback.directive });
+    expect(await echoed.json()).toEqual({ ok: true, dropped: 'echo' });
+    expect(session.messages.map((message) => message.role)).toEqual(['user']);
+
+    // A message the user really typed is not touched by the guard.
+    const reply = await post({ type: 'user-message', sessionId: session.id, content: 'still here!' });
+    expect(reply.status).toBe(202);
+    expect(session.messages.map((message) => message.content)).toEqual(['hi', 'still here!']);
+
+    await handle.stop();
+  });
 });
 
 describe('createDeliveryHandler', () => {
@@ -244,6 +315,58 @@ describe('createDeliveryHandler', () => {
     expect(calls[0]?.url).toBe('http://callback.test/speak');
     expect(calls[0]?.headers['authorization']).toBe('Bearer tok');
     expect(JSON.parse(calls[0]?.body ?? '{}')).toMatchObject({ kind: 'inject', sessionId: 's1' });
+  });
+
+  it('stamps an inject directive with a marker and remembers it for the echo guard', async () => {
+    const calls: string[] = [];
+    const markers = new OutreachMarkerLog({ now: () => 1000, newMarker: () => 'c0ffee00' });
+    const handler = createDeliveryHandler({
+      callbackUrl: 'http://callback.test/speak',
+      token: '',
+      fetchImpl: async (_url, init) => {
+        calls.push(init.body);
+        return { ok: true, status: 200 };
+      },
+      logger: recordingLogger().logger,
+      markers,
+    });
+
+    await handler(injectPayload);
+
+    expect(calls).toHaveLength(1);
+    expect(JSON.parse(calls[0] ?? '{}')).toEqual({
+      kind: 'inject',
+      sessionId: 's1',
+      directive: '[kairos-proactive:c0ffee00]\nReach out',
+      score: 0.7,
+      marker: 'c0ffee00',
+    });
+    expect(markers.contains('s1', '[kairos-proactive:c0ffee00]\nReach out')).toBe(true);
+  });
+
+  it('leaves a verbatim send untouched: no marker line, nothing tracked', async () => {
+    const calls: string[] = [];
+    const markers = new OutreachMarkerLog({ now: () => 1000, newMarker: () => 'c0ffee00' });
+    const handler = createDeliveryHandler({
+      callbackUrl: 'http://callback.test/speak',
+      token: '',
+      fetchImpl: async (_url, init) => {
+        calls.push(init.body);
+        return { ok: true, status: 200 };
+      },
+      logger: recordingLogger().logger,
+      markers,
+    });
+
+    await handler({ kind: 'send', sessionId: 's1', content: 'long time!', score: 0.7, breakdown: {} });
+
+    expect(JSON.parse(calls[0] ?? '{}')).toEqual({
+      kind: 'send',
+      sessionId: 's1',
+      content: 'long time!',
+      score: 0.7,
+    });
+    expect(markers.contains('s1', 'long time!')).toBe(false);
   });
 
   it('throws on an unsupported payload instead of POSTing', async () => {

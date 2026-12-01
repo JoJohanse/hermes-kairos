@@ -1,6 +1,5 @@
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_JEV_AUDIT_KEEP_LINES } from './jev-audit.js';
 import {
   DEFAULT_OUTCOMES_KEEP_LINES,
   OUTCOMES_FILE_NAME,
@@ -145,19 +144,17 @@ describe('OutcomesLog', () => {
     expect(warnings[0]).toContain('failed to append');
   });
 
-  it('keeps far more lines than the audit log by default (F5 rotation headroom)', () => {
+  it('retains 2000 lines by default, so a rotation keeps every unresolved delivery', () => {
     const fs = new MemoryFs();
     const many = Array.from({ length: 250 }, (_, i) => JSON.stringify(delivered('s1', i))).join('\n') + '\n';
     fs.files.set(FILE, many);
     const lineBytes = Buffer.byteLength(`${JSON.stringify(delivered('s1', 0))}\n`, 'utf8');
 
-    // A threshold that forces rotation; the outcomes default (2000) retains all
-    // 250 lines, whereas the audit log's 200 would have truncated them.
+    // A threshold that forces rotation; the default (2000) retains all 250 lines.
     new OutcomesLog({ dataDir: 'data', fs, maxBytes: lineBytes });
 
     expect((fs.files.get(FILE) ?? '').trim().split('\n')).toHaveLength(250);
     expect(DEFAULT_OUTCOMES_KEEP_LINES).toBe(2000);
-    expect(DEFAULT_JEV_AUDIT_KEEP_LINES).toBe(200);
   });
 });
 

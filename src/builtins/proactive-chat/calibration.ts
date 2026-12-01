@@ -26,6 +26,8 @@ export interface CalibrationAuditLine {
   tickUsage?: unknown;
   mappedOutcome?: string;
   legacyOutcome?: string;
+  /** True on a line that reused an earlier verdict instead of judging (see `gate-memo.ts`). */
+  memoHit?: unknown;
 }
 
 /** One parsed `jev-outcomes.jsonl` line (defensively typed). */
@@ -261,7 +263,7 @@ export function buildCalibration(
   const cost = buildCost(auditLines, byGateMode);
 
   return {
-    judgments: auditLines.length,
+    judgments: auditLines.filter((line) => line.memoHit !== true).length,
     deliveries: delivered.length,
     resolved: resolved.length,
     engaged,
@@ -301,20 +303,31 @@ function buildCost(
   for (const line of auditLines) {
     const mode = line.provider === 'jev' ? 'jev' : 'llm';
     const row = byMode[mode];
-    row.gateCalls += 1;
 
     const tick = asRecord(line.tickUsage);
+    let other = 0;
+    if (tick) {
+      other += tokenTotal(tick['assessment']) ?? 0;
+      other += tokenTotal(tick['generation']) ?? 0;
+    }
+    if (line.memoHit === true) {
+      // A reused verdict spent no gate call. Only what the tick went on to spend
+      // under it is its cost, and it must not count as a judgment.
+      if (other > 0) {
+        row.otherTokens += other;
+        otherTokens += other;
+      }
+      continue;
+    }
+
+    row.gateCalls += 1;
+
     const gatePair = (tick ? tokenTotal(tick['gate']) : undefined) ?? tokenTotal(line.usage);
     if (gatePair !== undefined) {
       row.gateTokens += gatePair;
       gateTokens += gatePair;
     }
 
-    let other = 0;
-    if (tick) {
-      other += tokenTotal(tick['assessment']) ?? 0;
-      other += tokenTotal(tick['generation']) ?? 0;
-    }
     if (other > 0) {
       row.otherTokens += other;
       otherTokens += other;

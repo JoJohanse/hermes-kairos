@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "description": "KAIROS sidecar <-> hermes-plugin/kairos cross-process contract. Byte-identical mirror: src/hermes-bridge/contract.json; identity is enforced by tests on both lanes.",
   "transport": {
     "contentType": "application/json",
@@ -34,8 +34,12 @@
     "inject": {
       "kind": "inject",
       "required": ["kind", "sessionId", "directive"],
-      "optional": ["score"],
-      "fieldTypes": {"kind": "string", "sessionId": "string", "directive": "string", "score": "number"}
+      "optional": ["score", "marker"],
+      "fieldTypes": {"kind": "string", "sessionId": "string", "directive": "string", "score": "number", "marker": "string"},
+      "marker": {
+        "directiveFirstLinePrefix": "[kairos-proactive:",
+        "purpose": "self-echo guard: the plugin injects the directive as a user turn, and the host echoes that turn back through pre_llm_call; a user message quoting a marker the plugin injected for the same session must not be forwarded as a user-message"
+      }
     },
     "send": {
       "kind": "send",
