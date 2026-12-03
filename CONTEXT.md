@@ -110,11 +110,27 @@ should use these names for modules and seams, not invented synonyms.
   while a delivery is unresolved (`outreach_pending`) or once the streak reaches
   `maxUnanswered`.
 - **Shadow policy** — `utility-shadow`: the utility policy runs in place of the
-  shipping decision and appends a `would-send` line to `policy-shadow.jsonl`
+  shipping decision and appends a **disagreement** line to `policy-shadow.jsonl`
   (ids and numbers only), never delivering, never recording a send slot and
-  never calling an LLM. The line's `actualOutcome` is what `score`'s arithmetic
-  would have banded at the same moment, so one file shows where the two
-  policies disagree. A dry run of `utility`, not "production plus logging".
+  never calling an LLM. Two shapes: `would-send` (`utility` wanted to speak;
+  `actualOutcome` is what `score`'s arithmetic would have banded at the same
+  moment) and `score-only` (`score` would have generated and `utility` declined,
+  with the reason). A quiet tick both policies agree on is not a line. A dry run
+  of `utility`, not "production plus logging".
+- **Shadow comparison / paired acceptance** — phase 4's two tools.
+  `npm run shadow` summarises a real deployment's shadow stream into
+  **intrusiveness only** (a shadow run sends nothing, so a response rate would be
+  invented). The stream is fed by a **shadow ledger** (`shadow-ledger.ts`), not
+  the real stores: a shadow run never writes the send log or a `delivered` line,
+  so reading them would count ticks instead of sends. `npm run acceptance`
+  supplies the other half by running the same scripted user through both
+  policies; its model answers only inside active hours and only when the last
+  *answer* is at least 8 h old — a spacing rule, not a per-day quota, so neither
+  policy wins by construction. The result is not a pass: `utility` is quieter but
+  answers less, because its reciprocity loop shortens the threshold past the
+  spacing floor. The default policy stays `score` for that reason and because
+  flipping it would break `plugin.test.ts`, the frozen oracle; a switch is a
+  config change (`decision.policy: "utility"`), not a default change.
 - **Candidate** — a proposed outreach with intent, evidence and a validity
   window (`candidates.ts`). Phase 2. Ranked deterministically by
   `priority × intentPrior × freshness` (ties by earlier expiry, then id), and

@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 |---|---|
-| 状态 | 阶段 0、1、2、3 已实现（2026-12-01）；四项关键决策已确认（§2），D4 的自回声验证已完成并复现（§8.1）。实现与本文原设计的偏离见 §6.4.2（`outreach_pending`）、§6.5.1（休眠会话保留）、§6.3.2（不可达候选的过滤与 θ ≤ 先验）、§6.2.4（节律基线）与 §6.4.4（忙碌守卫是硬否决）。阶段 4 仍为提案 |
+| 状态 | 阶段 0、1、2、3、4 已实现（2026-12-01 至 2026-12-03）；四项关键决策已确认（§2），D4 的自回声验证已完成并复现（§8.1）。实现与本文原设计的偏离见 §6.4.2（`outreach_pending`）、§6.5.1（休眠会话保留）、§6.3.2（不可达候选的过滤与 θ ≤ 先验）、§6.2.4（节律基线）与 §6.4.4（忙碌守卫是硬否决）。阶段 4 交付了影子对比与成对验收，但**默认策略仍为 `score`**：切换被冻结的接线 oracle 阻断，见 §8.2 |
 | 日期 | 2026-11-30。§8.1 的验证记录写于 2026-12-01，实验于 2026-11-30 进行 |
 | 基线 | `afc969b` |
 | 范围 | `src/builtins/proactive-chat/`、`src/hermes-bridge/`、`hermes-plugin/kairos/`，以及内核的两处加法改动（§6.7） |
@@ -146,7 +146,8 @@ post_llm_call ──────────────► turn-end ───�
 | `clocks.ts` | 新 | **1（已实现）** | 纯函数：三个对话时钟 |
 | `reciprocity.ts` | 新 | **1（已实现）** | 纯函数：互惠状态的更新、沉默阈值、退避、静音 |
 | `policy-utility.ts` | 新 | **1（已实现）** | 纯函数：效用、前瞻、可发性判定 |
-| `policy-shadow.ts` | 新 | **1（已实现）** | `utility-shadow` 的"本会发送"流（`policy-shadow.jsonl`） |
+| `policy-shadow.ts` | 新 | **1（已实现）** | `utility-shadow` 的分歧流（`policy-shadow.jsonl`）：`would-send` 与阶段 4 的 `score-only` |
+| `policy-comparison.ts` | 新 | **4（已实现）** | 纯函数：把影子流汇总成打扰度对比（双方各说多少、按意图、按会话、分歧原因） |
 | `intent.ts` | 新 | 2 | 意图枚举与策略表（阈值、配额、时效） |
 | `digest.ts` | 新 | 2 | 摘要请求的构造、解析与校验 |
 | `candidates.ts` | 新 | 2 | 候选与开环的生命周期、确定性选择 |
@@ -158,6 +159,8 @@ post_llm_call ──────────────► turn-end ───�
 | `delegate.ts` | 改 | 2 | 结构化指令简报。标记行不在这里：由 bridge 在交付出口加盖 |
 | `src/hermes-bridge/echo-guard.ts` | 新 | 0 | 外联标记表：签发、按会话匹配、过期 |
 | `src/scripts/sim.ts` | 新 | **0（已实现）、1（U1/U2）** | 基线仿真与 `npm run sim` |
+| `src/scripts/shadow-report.ts` | 新 | **4（已实现）** | `npm run shadow`：影子流的离线对比报告 |
+| `src/scripts/acceptance.ts` | 新 | **4（已实现）** | `npm run acceptance`：同一脚本用户下 `score` 与 `utility` 的成对验收 |
 | `index.ts` | 改 | 0、**1（已实现）**、2 | 用户消息时作废 gate 裁决、按时区构造上下文（阶段 0）；互惠状态接线、快照 v2 与 v1 迁移、`hasPending`（阶段 1）；摘要编排、agent 消息耦合 |
 | `config.ts`、`types.ts` | 改 | 0–**1（已实现）**–3 | 新字段与新类型 |
 | `src/hermes-bridge/main.ts`、`contract.json` | 改 | 0、**1（已实现）**、**3（已实现）** | 标记与回声防护（阶段 0，契约 `version: 2`）；`turn-end`、`/health.contract`（阶段 1，契约 `version: 3`）；`external-event`（阶段 3，契约 `version: 4`） |
@@ -687,7 +690,9 @@ D2 接受的代价与对应的最小化措施：
 |---|---|---|
 | `jev-audit.jsonl` | 阶段 0：保留 2000 行、上限 4 MiB，沿用裁决且花了 token 的 tick 写 `memoHit: true` 行。**阶段 2（已实现）**：gate 行增加 `policy`、`intent`、`candidateId`、`utility{value,timeFitness,sendBudget,utility,threshold}`；全部可选，`score` 策略的行保持阶段 1 形状 | 0、2 |
 | `jev-outcomes.jsonl` | **阶段 2（已实现）**：`delivered` 增加可选的 `intent`、`candidateId`（`resume` 保持不写，读回时当作 `resume`）；新增 `annotated` 行型 | 2 |
-| `policy-shadow.jsonl`（新） | **已实现（阶段 1）**：`utility-shadow` 的"本会发送"记录（`policy-shadow.ts`，`PolicyShadowLog`，`type: 'would-send'`），只含 id、意图、效用分项。不写进 audit，避免污染成本与校准统计。每次 512 KiB 轮转到最后 2000 行；`wait`/`none` 的 tick 不记录——影子要回答的是"utility 会在什么时候开口"，记下每个安静的 tick 只会把它埋掉。**注意实现语义**：`utility-shadow` 替换本 tick 的结果，而不是在旁边与 `score` 并行——它不发送、不记发送槽、不花 LLM。`actualOutcome` 记录的是**同一时刻 `score` 的算术会给出什么裁决**（`decide` 是纯算术、零花费），所以一个文件就能回答"两个策略在这里会不会分歧"，不必跨两次运行对比 | 1 |
+| `policy-shadow.jsonl`（新） | **已实现（阶段 1、4）**：`utility-shadow` 的分歧记录（`policy-shadow.ts`，`PolicyShadowLog`），只含 id、意图、效用分项。不写进 audit，避免污染成本与校准统计。每次 512 KiB 轮转到最后 2000 行；两个策略都安静的 tick 不记录——影子要回答的是"两个策略会不会分歧"，记下每个安静的 tick 只会把它埋掉。**注意实现语义**：`utility-shadow` 替换本 tick 的结果，而不是在旁边与 `score` 并行——它不发送、不记发送槽、不花 LLM。**阶段 4 把流改成双向**：`would-send`（`utility` 想发，`actualOutcome` 是同一时刻 `score` 的纯算术裁决，新增可选 `scoreValue`）与 `score-only`（`score` 会发而 `utility` 不发，带 `utilityReason`）。只有 `would-send` 时，影子看不到 `utility` 的克制，而克制正是切换所交易的属性 | 1、4 |
+| `npm run shadow`（新） | **阶段 4（已实现）**：读影子流，输出打扰度对比（双方各说多少/天、按意图、按会话、分歧原因）到 `<dataDir>/reports/shadow-<stamp>.{json,md}`。**不报回应率**：影子不发消息，没人回应，报一个就是编造。回应率由 `npm run acceptance` 补 | 4 |
+| `npm run acceptance`（新） | **阶段 4（已实现）**：同一个脚本用户下跑 `score` 与 `utility`，比较两边的回应率与打扰度。用户模型按**活跃时段 + 最小间隔**作答（时段外不答；距上一次「已答」的外联不足 8 小时不答），不按每日配额——配额模型会让「每天 1 条」的策略凭构造取胜。已钉为基线（A1/A2），退出码 1 表示漂移 | 4 |
 | `npm run report` | **阶段 2（已实现）**：按意图的回应率与反应标签分布（`CalibrationMetrics.byIntent`，Markdown 报告新增 "By intent" 表）。gate 调用量与退避轨迹从既有的 gate 行与结果流读出，未单独成表 | 2 |
 
 `annotated` 的形状：`{ type, refDeliveredAt, sessionId, reaction, at }`，不含文本，也不含意图（意图在内存中随待标注记录保留，标注时经事件交给心跳）。
@@ -795,6 +800,10 @@ Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 
 | gate 记忆（阶段 0，已实现） | `gate-memo.test.ts`：指纹分桶、四档间隔规则、失败不立即重试、作废、上限；以及插件级的一条：用户发言后重新询问。`heartbeat.test.ts`：间隔内沿用、未变状态四档后重问、交付后重新询问、审计行的写与不写 |
 | 用户时区（阶段 0，已实现） | `decision.test.ts`：全部用 UTC 时刻加命名时区断言，不依赖机器时区，含夏令时；`heartbeat.test.ts`：按用户时区的安静时段否决且零 gate 调用、gate 状态里的 `hourOfDay` |
 | `npm run sim`（阶段 0，已实现；阶段 1 追加 U1/U2；阶段 2 追加 C1/C2/C3） | `sim.test.ts`：每个场景与基线一致（A–G、G1、G3、U1、U2、C1、C2、C3）；F 与 B 逐分钟相同；G1 与 G3 的调用次数相等；U1 的验收断言（≤2 条、第二条更晚）；U2 的每日发送数；C1 的意图归因、C2 的排序顺序、C3 的「θ ≤ 先验才可达」；漂移时的报告文本 |
+| `policy-comparison.test.ts`（**已实现，阶段 4**） | 空流给零而非 `NaN`；`both`/`utilityOnly`/`scoreOnly` 三分；缺 `actualOutcome` 的行算 utility-only 而非一致；分歧原因/意图/会话分组；窗口与每日速率；畸形行被丢弃而不连坐；结论的三种门（数据不足、`score` 从未发言、更安静/更吵） |
+| `shadow-report.test.ts`（**已实现，阶段 4**） | 无数据 ⇒ 不写盘；JSON+Markdown 产物、`declineReasons` 计数、结论文本；写失败仍返回 Markdown；数据不足时给出「无结论」而非假结论；Markdown **不含回应率**（影子测不出） |
+| `acceptance.test.ts`（**已实现，阶段 4**） | 活跃时段 + 最小间隔：时段外不答、间隔不足不答、间隔从「上一次已答」而非「上一次外联」量起（否则刷屏会不断重置时钟）、工厂给每次运行独立历史；两 arm 仅 `policy` 不同且共用 `replyModel` 工厂；结果确定；`checkAcceptance` 的两面判据；基线 A1/A2 复现 |
+| `heartbeat.test.ts`（阶段 4 扩充） | `score-only` 行：`score` 会发而 `utility` 不发时写入，带 `utilityReason` 与 `scoreValue`，仍零 LLM、零发送；两边都安静的 tick 不写行（突变验证：关掉该分支 ⇒ 测试变红） |
 
 既有测试随行为有意改变的地方：`main.test.ts` 里事件总线回退路径的回调体断言加上了标记行；两条"10 分钟后再问 gate"的既有测试把第二次 tick 挪到 18:45（满一个最小间隔），意图不变；`config.test.ts` 与 `outcomes.test.ts` 里对完整配置和保留行数的断言随新字段更新。每个改过的测试文件都对照 HEAD 逐条核对过测试名，没有测试被删除。`plugin.test.ts` 未改动且保持通过。`npx tsc -p tsconfig.test.json` 在改动测试后必须通过。
 
@@ -821,6 +830,25 @@ Python lane 侧的常量：回声窗口 120s；sidecar 侧：标记表窗口 10 
 | **R1** | **1 周 1 条** | — | **`utility` + 候选 + 学到「周一 19:00」习惯的节律直方图。同一个候选在 C1 里 09:05 就发，这里等到 19:00——§9「发送落在用户节律高段」的缩影** |
 | **R2** | **0 条** | — | **`utility` + 候选，用户整周都在另一个会话里聊天（`heat = 0`）。忙碌是硬否决，候选整周都发不出去、最终过期；去掉守卫它会像 C1 一样在 09:05 发出，所以这个 0 有意义** |
 `sim.test.ts` 里另有一条验收测试直接断言 U1 的发送数 ≤ 2 且第二条晚于第一条、U2 的每日发送数在 2 与 4 之间。每次改动决策代码都要跑。
+
+**阶段 4 的成对验收（`npm run acceptance`）** 与 `npm run sim` 同样纪律：每个画像带基线，数字漂移则退出码为 1，`acceptance.test.ts` 同时跑一遍。
+
+用户模型按**时段与间隔**作答，而不是按每日配额：外联落在用户活跃时段（UTC 07:00–22:00）之外不答；距上一次「已答」的外联不足 8 小时不答。之所以不用配额模型：一个「每天答前 N 条」的模型会让每天 1 条的策略凭构造取胜、每天 2 条的凭构造落败，结果就成了参数的函数，而不是策略的函数——这正是独立审查发现并否掉的第一版。
+
+实测（已钉为基线）：
+
+| 画像 | 策略 | 发送 | /天 | 回应率 | 回应中位延迟 |
+|---|---|---|---|---|---|
+| A1（1 周） | `score` | 14 | 2.00 | 100.0% | 4 min |
+| A1（1 周） | `utility` | 10 | 1.43 | 88.9% | 4 min |
+| A2（4 周） | `score` | 56 | 2.00 | 100.0% | 4 min |
+| A2（4 周） | `utility` | 45 | 1.61 | 81.8% | 4 min |
+
+结果是**部分通过**，而且是有信息量的部分通过：`utility` 更安静（1.43/天 vs 2.00/天），但回应率更低（88.9% vs 100%）。原因在 `utility` 自己的反馈循环——用户每次都答，互惠 EWMA 趋近 1，自适应阈值被压到约 6 小时的下限，于是它有几次把外联挤进了 8 小时的间隔地板之内，这些就得不到回答。换句话说：**对一个秒回的用户，`utility` 会越来越勤，勤到开始被嫌烦**。这是 `score` 的固定节奏（07:00 与 18:00，相隔 11 小时）不会犯的错。
+
+延迟中位数的标注要当心：解析是 **FIFO**（与插件的 `OutcomeTracker` 一致），一条回复解析的是该会话**最早**的未解决投递，不一定是它真正在回的那条。两个 arm 用同一规则量，所以仍可比，但它不是真正的「回复耗时」。
+
+因此 §8.2 的验收标准（回应率与打扰度**都不劣**）在机制层面**没有达成**。这不是模型的偏差，而是模型暴露了一个真实的风险：自适应阈值在「总是回应」的用户身上会过冲。真正的证据仍只能来自部署的影子流（它没有这个问题——影子不发，也不学习反馈）。
 
 ---
 
@@ -948,7 +976,7 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 | **1 闭环时机**（已完成，2026-12-01） | `turn-end` 与消息溯源（契约 v3、`Message.metadata`）；三时钟（`clocks.ts`）；`utility` 与 `utility-shadow` 策略（此时只有 `resume`，`value`/`rhythm`/`heat` 为 1）；互惠状态（`reciprocity.ts`）；`policy-shadow.jsonl`；快照 v2 与 v1 迁移；抖动与前瞻；`outreach_pending` | **验收标准已达成**（`npm run sim`）：从不回复的画像 U1 在 4 周内只发 2 条，且第二条晚于第一条（间隔随退避递增）；秒回画像 U2 收敛到约 6h 间隔（每天约 3 条，2 周 37 条）。休眠会话保留推迟到阶段 2（§6.5.1）。**独立审查后修掉**：宿主回复被当作「我方之前的外发」喂进提示词（`context.ts` 现排除 `origin: 'reply'`）；`self` 模式外发未打溯源标记（现传 `origin: 'outreach'`）；`claim_turn` 的跨会话共用键（现按会话）；`turn-end` 分类读的是会被时间窗口裁剪的标记表（现独立一张只按数量裁剪的表）；`#gateState.idleMinutes` 读的是任意活动（现读用户缺席）；sidecar 未强制契约的 4000 字符上限（现裁剪） |
 | **2 意图层**（已完成，2026-12-01） | 摘要（`digest.ts`）；候选与开环（`candidates.ts`、`intent.ts`）；指令简报（`brief.ts`）；反应标注（`annotated` 行）；审计与结果流扩展；按意图的校准报告。**休眠会话保留未做**（§6.5.1） | **已达成**：`phase2-wiring.test.ts` 证明一次外联带 `intent` 与 `candidateId` 落入结果流（`resume` 是唯一的无意图外联，且它只在没有任何候选时发生，所以"带意图与依据"的口径是"非 `resume` 的占比"）；`negative` 标签写入 `mutedUntil` 并计入 `byIntent.reactions`；sim C1/C2 钉住排序与意图归因 |
 | **3 信号扩展**（已完成，2026-12-01） | 节律模型（`rhythm.ts`）；忙碌守卫与断点加成（`heat.ts`）；外部事件（契约 v4 `external-event` → 内核 `external:event` → `event` 候选） | **已达成**：sim R1 把发送从 09:05 移到用户习惯的 19:00（`npm run sim`），R2 证明忙碌守卫是零发送；`src/hermes-bridge/main.test.ts` 与 `phase2-wiring.test.ts` 端到端证明事件不写 transcript、只生成 `event` 候选。**独立审查后修掉**：`#handleExternalEvent` 用事件自身的 `at` 裁剪**全局**候选存储（一个未来时间的日历事件会删掉别的会话的候选；现夹到 `now` 并用 `now` 裁剪）；一条消息就能改变发送时刻（`weight` 降到 0.95 恰好等于 `margin`；现加 `RHYTHM_MIN_SAMPLES = 5` 门）；`score` 下也写直方图（现按策略门控，默认部署不新增落盘）；`heat` 的 `break` 依赖有序输入（现为 `continue`）；学习侧接线零覆盖（现由真实时钟的插件级测试钉住） |
-| **4 校准与切换** | 影子模式对比；意图先验；把默认策略切到 `utility` | 影子数据证明 `utility` 在回应率与打扰度上不劣于 `score` |
+| **4 校准与切换**（已完成，2026-12-03） | 影子对比工具（`policy-shadow.jsonl` 的双向分歧 + 影子账本 + `npm run shadow`）；成对验收仿真（`npm run acceptance`）；意图先验（阶段 2 已落地，阶段 4 只补按意图的对比）；默认策略切换的评估 | **部分达成，且结论不是「切」**：`npm run acceptance` 在「活跃时段 + 8 小时间隔」用户模型下显示 `utility` 更安静（1.43/天 vs 2.00/天）但回应率更低（88.9% vs 100%，A1；81.8% vs 100%，A2）——它的互惠反馈把阈值压到间隔地板以内，对秒回用户过冲。两面判据只满足一面。`npm run shadow` 在真实部署的影子流上给出打扰度对比，**但无法给回应率**（影子不发，无人可回）。**默认策略没有切换**：既因为上面的机制结论不充分，也因为 `plugin.test.ts` 是冻结的接线 oracle，它从不设 `decision.policy`、完全依赖默认 `score`，切默认会打破其中 23 个测试。解封条件与证据见 §8.2 末。**独立审查后修掉**：影子流统计的是「超阈值的 tick」而非「本会发送的条数」（影子不发，真实发送日志与结果流永远为空，于是 `score` 每个心跳都 `generate`、`utility` 从不见 `outreach_pending`；4 天实测记了 2,155 条而真实策略只发 24 条——现加 `shadow-ledger.ts` 模拟两侧各自的记账）；`enoughData` 在 `score` 从未发言而 `utility` 发言时谎报「数据不足」（现直接判 `intrusivenessNotWorse: false`）；成对验收的回应率是 `perDay` 参数的套套逻辑（现改为时段 + 间隔模型，并如实钉住「utility 回应率更低」）；每日速率的分母取自分歧跨度而非运行时长（现支持 `--since/--until` 并标注 `derived`）；`replyModel` 的闭包状态被两个 arm 共享（现为工厂） |
 
 阶段 0 可以独立上线：它不改变任何发送决策逻辑。阶段 1 的新行为只在显式选择 `decision.policy: "utility"`（或 `"utility-shadow"`）时生效，默认的 `score` 逐字节不变。
 
@@ -962,7 +990,47 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 
 阈值高于 0.666 时发送会减少：自回声带来的虚假 `arousal` 提升曾让分数够得到阈值，去掉后只剩文档描述的饱和分 0.666。这是回到文档语义，不是回归。
 
-每个阶段结束时的固定检查：`npm test`、`npx tsc -p tsconfig.test.json`、`npm run sim`、`npm run report`。
+每个阶段结束时的固定检查：`npm test`、`npx tsc -p tsconfig.test.json`、`npm run sim`、`npm run report`。阶段 4 追加 `npm run shadow` 与 `npm run acceptance`。
+
+**阶段 4 的两个工具回答两个不同的问题，不能互相替代。**
+
+`npm run shadow` 读真实部署的 `policy-shadow.jsonl`。影子运行**不发任何消息**，所以它只能回答「打扰度」：`utility` 与 `score` 各自**本会发送多少条**、落在什么意图上、在哪一侧分歧。它对「回应率」无能为力——没人收到消息，就没人回应。报告里明确写了这一点，不会伪造一个回应率。
+
+**影子必须自己记账，否则统计的是 tick 而不是发送。** 这是独立审查抓到的 blocker：影子运行不写真实发送日志、也不写 `delivered` 行，于是 `score` 的冷却与配额（在 `evaluateGuardrails` 里）永不生效、`utility` 的 `outreach_pending` 永不触发——两侧都会在每个心跳上「想发」。4 天实测里真实 `score` 发 24 条，影子却记了 1,440 条 `score-only`；`utility` 真实发 2 条，影子记了 2,155 条 `would-send`。计数与心跳频率成正比，这就是证据。`shadow-ledger.ts` 因此为两侧各模拟一份发送历史：`score` 的每次 `generate` 记入影子日志并参与后续的冷却/配额判定；`utility` 的每次本会发送打开一个「未回应」标记，直到超过 `engagementWindowHours`（视为 `ignored`，累加 streak）或用户真的在这之后发言（视为已答）。这是一个**悲观**假设（假设用户从不回应影子本会发出的消息），对打扰度比较是保守方向，也正因如此影子报告仍然不报回应率。
+
+为了让影子的对比完整，阶段 4 把流从单向改成了双向：
+
+- `would-send`：`utility` 想发。新增可选的 `scoreValue`，记录同一时刻 `score` 的分数，便于比较量级。
+- `score-only`：`score` 会发（`generate`）而 `utility` 不发，附带 `utilityReason`（`better_moment_ahead`、`silence_below_threshold` 等）与 `utility` 的分数（若算到了）。**没有这一行，影子里看不到 `utility` 的克制**——它恰恰是切换所交易的东西。
+
+两者都只在**分歧**时写行（`would-send` 且 `score` 也 `generate` 的那条是一致行，会写，用于分母；两边都安静的 tick 不写）：影子要回答的是"两个策略会不会在这里分歧"，记下每个安静的心跳只会把信号埋掉。
+
+`npm run acceptance` 补上另一半。它用**同一个脚本用户**跑两个策略，比较两边的回应率与打扰度。用户模型按**活跃时段（UTC 07:00–22:00）与最小间隔（8 小时，从「上一次已答」量起）**作答，而不是按每日配额：配额模型会让每天 1 条的策略凭构造取胜、每天 2 条的凭构造落败，结论就成了参数的函数。这不是证据，而是机制——它检验的是「`utility` 的反馈循环会不会过冲」。真实证据仍只能来自部署的影子流。
+
+实测（`npm run acceptance`，已钉为基线）：
+
+| 画像 | 策略 | 发送/天 | 回应率 | 回应中位延迟 |
+|---|---|---|---|---|
+| A1（1 周） | `score` | 2.00 | 100.0% | 4 min |
+| A1（1 周） | `utility` | 1.43 | 88.9% | 4 min |
+| A2（4 周） | `score` | 2.00 | 100.0% | 4 min |
+| A2（4 周） | `utility` | 1.61 | 81.8% | 4 min |
+
+**结论不是「`utility` 全面更好」。** 它更安静（1.43 vs 2.00 条/天），但回应率更低（88.9% vs 100%）：用户每次都答，互惠 EWMA 趋近 1，自适应阈值被压到约 6 小时的下限，于是有几次外联挤进了 8 小时的间隔地板之内，得不到回答。延迟中位数（4 分钟）两边相同，因为被答的那几条都答得很快；「回应中位延迟」按 **FIFO** 解析（与 `OutcomeTracker` 一致），两个 arm 用同一规则量，可比，但不是真正的回复耗时。
+
+**为什么默认策略没有切换。** 阶段 4 的完成标志是"影子数据证明 `utility` 不劣于 `score`"。有两条独立的理由说现在还不行：
+
+1. **机制证据不足，而且指向相反。** 成对验收（模型，非真实数据）显示 `utility` 在打扰度上更优、在回应率上更差——正好各占一面。它暴露的是 `utility` 对「总是回应」的用户会过冲，这是切换前应当先解决的问题，不是切换的理由。
+2. **接线 oracle 挡着。** `plugin.test.ts` 全程不设 `decision.policy`，完全依赖默认 `score`，并钉住了 HOLD band、`proactive:held`、`proactive:skipped` 的裸原因字符串（`quiet_hours` 而非 `utility` 的 `veto:quiet_hours`）、以及"默认策略恰好 1 个订阅"的计数。把默认改成 `utility` 会让其中 23 个测试失败，而这需要改 `plugin.test.ts`——项目约束明确禁止（"oracle 不动"）。
+
+因此阶段 4 的交付是**让切换成为一次有数据支撑的、一步即可完成的决定**，而不是现在就切：
+
+1. 部署方在真实流量上跑 `decision.policy: "utility-shadow"`，用 `npm run shadow` 收集打扰度证据（`--since/--until` 给出真实运行窗口，否则报告会标注分母是分歧跨度）；
+2. 先处理上面第 1 条暴露的过冲（阈值下限与间隔地板的关系），让成对验收的两面都站得住；
+3. 当真实影子数据也指向 `utility` 不劣时，切换是一次配置变更（`decision.policy: "utility"`），不需要改代码；
+4. 若要改默认值本身，必须先解冻 `plugin.test.ts`——那是一次显式的约束变更，需要单独的决策，不属于阶段 4。
+
+这几点都写进了 §10 的开放问题。
 
 ---
 
@@ -980,6 +1048,9 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 | 发送落在用户节律前 20% 时段的比例 | **R1：学到 19:00 习惯后发送从 09:05 移到 19:00** | ≥ 60% | 3 |
 | 每段对话的摘要调用 | 不适用 | ≤ 1 | 2 |
 | 每 tick 决策类 LLM 调用 | 否决 0 次，≤1 次裁决；`utility` 下 `wait`/`none` 也是 0 | 不变 | 全部 |
+| 成对验收：`utility` 对 `score` 的打扰度 | **A1：1.43/天 vs 2.00/天；A2：1.61/天 vs 2.00/天**（`npm run acceptance`） | `utility` 不多于 `score` | 4 |
+| 成对验收：`utility` 对 `score` 的回应率 | **A1：88.9% vs 100%；A2：81.8% vs 100%**——`utility` **更低** | `utility` 不低于 `score` | 4 |
+| 影子对比：真实流量的打扰度 | 需部署方跑 `utility-shadow` 后由 `npm run shadow` 读出 | `utility` 不多于 `score` | 4 |
 
 ---
 
@@ -988,7 +1059,7 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 **风险**
 
 - **摘要误报。** LLM 可能从对话里"推断"出不存在的待办。OpenClaw 的"推断承诺并跟进"实验就被移除了。对策：证据门、解析失败即无候选、`utility` 先走影子模式。
-- **默认值改变观感。** 冷启动 24h 比今天的约 6h 慢得多。对策：只在 `utility` 下生效，切换默认是阶段 4 的独立决定。
+- **默认值改变观感。** 冷启动 24h 比今天的约 6h 慢得多。对策：只在 `utility` 下生效；**阶段 4 没有切换默认**，理由见 §8.2。
 - **新增 LLM 成本。** 摘要每段对话一次，输入约 12 条消息。与此同时 gate 调用从每天近千次降到几十次，总成本大概率是下降的；用校准报告的成本表核实。
 - ~~契约两端版本错配。~~ **已由 `/health` 的 `contract` 字段覆盖**（阶段 1）：两端都能读到对方的契约版本，sidecar 同时接受新旧事件类型，混用时可诊断。
 - **隐私面扩大。** 见 §6.5.2。
@@ -999,12 +1070,13 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 2. **hermes 侧的硬否决。** 能否让 agent 在发现外联已不合时宜时可靠地什么都不发，需要确认 hermes 是否有抑制出站消息的途径。在此之前指令简报里不写"不合时宜则保持沉默"，因为 agent 无法真正做到。
 3. **休眠会话的外联。** sidecar 重启后，尚未被 hermes 重建的会话不会被评估。本文只保证它们的候选不丢失（阶段 2 才落盘）；是否以及如何主动联系它们留待后续。**该问题目前还卡在 oracle 上**：`plugin.test.ts` 钉住"运行时移除的会话必须被丢弃"，休眠保留（§6.5.1）要先修改这条 oracle，而那违背"oracle 不动"的约束。
 4. **用户显式控制。** 是否提供一个 hermes 命令（例如暂停主动消息、手工标注 `negative`）。`negative` 的手工标注类别在现有设计中是保留的，本设计只补上了自动来源。
-5. ~~**外部事件的入口。**~~ **已由阶段 3 设计并实现**：复用 sidecar 已有的 `POST /events`，新增契约 v4 的 `external-event`
-   （`{sessionId, kind, summary, at?}`）。bridge 只做校验与中继——在内核总线上发 `external:event`，**不写 transcript**——
-   事件的业务含义完全属于插件策略（`decision.intents.event`）。仍未设计的是**事件源本身**：谁来决定「日历条目开始」算不算一个事件、
+5. ~~**外部事件的入口。**~~ **已由阶段 3 设计并实现**：复用 sidecar 已有的 `POST /events`，新增契约 v4 的 `external-event`
+   （`{sessionId, kind, summary, at?}`）。bridge 只做校验与中继——在内核总线上发 `external:event`，**不写 transcript**——
+   事件的业务含义完全属于插件策略（`decision.intents.event`）。仍未设计的是**事件源本身**：谁来决定「日历条目开始」算不算一个事件、
    以及需要哪些 `kind`。目前 `kind` 只是自由字符串，插件不解释它。
 6. **`ts` 字段生效。** 原列为阶段 0。事件到达与发生的偏差只有秒级，而生效需要扩展内核的 `appendMessage` 签名，收益不匹配，降为可选。
 7. **回声窗口与"慢回合"。** 两条 lane 的窗口（120s / 10 分钟）覆盖的是正常调度。若宿主休眠或一个回合跑了十分钟以上，注入的回声会落在两个窗口之外，被当作真实用户消息（情绪重置、`engaged`）。标记本身不可猜且每会话有上限，因此把窗口放长到"直到下一条真实用户消息"几乎没有代价——留待与"人工标注"一起做，因为它同时改变假阳性面（用户在自己转录里引用标记行会被丢弃）。
+8. **默认策略是否切到 `utility`。** 阶段 4 让这个决定变得可做，但没有做，而且现在的证据是**反对**立即切换的。成对验收（机制，非真实数据）显示 `utility` 更安静但回应率更低：对「总是回应」的用户，互惠 EWMA 把阈值压到间隔地板以内，产生过冲。真实流量的影子数据还需要部署方跑 `utility-shadow` 才能收集。更硬的阻碍仍是接线 oracle：`plugin.test.ts` 完全依赖默认 `score`，切默认会打破 23 个测试，而项目约束禁止改它。解封路径：(a) 先解决阈值下限与间隔地板的过冲（例如把 `minSilenceHours` 抬到间隔地板之上，或在互惠因子极低时不再缩短间隔），让成对验收的回应率一面也站得住；(b) 部署方影子数据证明 `utility` 打扰度不劣，然后以配置变更（`decision.policy: "utility"`）切换——不改代码、不碰 oracle；(c) 若一定要改默认值本身，先显式决定解冻 `plugin.test.ts`，把那 23 个测试迁到「显式 `score`」的 slice 上。在 (a)+(b) 或 (c) 发生之前，默认保持 `score`。
 
 ---
 
@@ -1055,6 +1127,7 @@ console.log(`C socialNeed lastBefore=${lastBefore} firstAfter=${firstAfter}`);
 | **Reciprocity**（互惠） | 用户对外联的回应在会话上的累积，驱动沉默阈值的自适应与静音（`reciprocity.ts`） |
 | **Receptivity / 时刻质量** | 某一时刻适合打扰的程度，由时窗、节律、活跃度、发送余量相乘（阶段 1：时窗 × 发送余量） |
 | **Lookahead**（前瞻） | 发送前对近未来时刻质量的比较，"等待"由此成为一等动作 |
-| **Shadow**（影子） | 只记录、不发送的策略运行方式（`utility-shadow`，写 `policy-shadow.jsonl`） |
+| **Shadow**（影子） | 只记录、不发送的策略运行方式（`utility-shadow`，写 `policy-shadow.jsonl`）。阶段 4 起记录**双向**分歧：`would-send`（`utility` 想发）与 `score-only`（`score` 想发而 `utility` 不发） |
+| **Attentive user**（专注用户） | 成对验收的用户模型：只在活跃时段（UTC 07:00–22:00）作答，且距上一次「已答」外联不足 8 小时不答。按间隔而非每日配额，避免结论退化成参数的函数（阶段 4） |
 | **Dormant session**（休眠会话） | 已从快照恢复、但尚未被 hermes 重建的会话。**保留未实现**（§6.5.1） |
 | **Echo**（回声） | 由本插件触发的回合经 hook 回流到 sidecar 的事件 |

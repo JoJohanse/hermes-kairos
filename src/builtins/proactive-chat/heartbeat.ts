@@ -39,6 +39,7 @@ import { GateMemo, gateFingerprint, type GateVerdict } from './gate-memo.js';
 import type { GateProvider, JevAuditEntry, JevAuditSink, JevAuditTickUsage } from './jev-audit.js';
 import type { DeliveredOutcomeEvent, OutcomeGateMode, OutcomeResolution } from './outcomes.js';
 import type { PolicyShadowSink } from './policy-shadow.js';
+import { ShadowLedger } from './shadow-ledger.js';
 import { readHeat, type OtherSessionActivity } from './heat.js';
 import type { RhythmState } from './rhythm.js';
 import {
@@ -257,9 +258,16 @@ export class Heartbeat {
   readonly #deps: HeartbeatDeps;
   /** Per-session memory of the last gate judgment (see `gate-memo.ts`). */
   readonly #gateMemo: GateMemo;
+  /**
+   * Simulated post-send bookkeeping for `utility-shadow`, so the shadow stream
+   * counts would-be sends rather than ticks above a threshold. `undefined` when
+   * no shadow sink is configured (nothing would read it).
+   */
+  readonly #shadowLedger: ShadowLedger | undefined;
 
   constructor(deps: HeartbeatDeps) {
     this.#deps = deps;
+    this.#shadowLedger = deps.shadow === undefined ? undefined : new ShadowLedger();
     this.#gateMemo = new GateMemo({
       minIntervalMs: deps.config.decision.gate.minIntervalMinutes * 60_000,
     });
@@ -558,6 +566,97 @@ export class Heartbeat {
       ...(intentSends === undefined ? {} : { intentSends }),
     });
 
+    if (config.decision.policy === 'utility-shadow') {
+      // A dry run: record the comparison and end the tick. The `score` policy's
+      // tick is replaced, not doubled, so the comparison a shadow run exists for
+      // is recorded here instead: what would `score` have said at this same
+      // moment? `decide` is pure arithmetic and spends nothing.
+      //
+      // Both sides read a SHADOW ledger, not the real send log: a shadow run never
+      // sends, so the real log stays empty and `outcome` never gets a `delivered`
+      // line. Reading them would make every heartbeat look like a fresh
+      // opportunity — `score` would band `generate` on every tick (its caps live in
+      // `evaluateGuardrails`) and `utility` would never see `outreach_pending` — so
+      // the stream would count ticks, not would-be sends (a 4-day run reported
+      // 2,155 where the real policy made 24). `shadow-ledger.ts` simulates each
+      // policy's post-send bookkeeping instead.
+      const ledger = this.#shadowLedger;
+      const scoreSends = ledger?.scoreSends(session.id, now) ?? [];
+      const scoreLastSendAt = scoreSends.length > 0 ? (scoreSends[scoreSends.length - 1] as number) : undefined;
+      const scoreThisHour = scoreSends.filter((at) => now - at < 3_600_000).length;
+      const scoreDecision = decide({
+        emotion,
+        now,
+        lastMessageAt: session.lastActivityAt,
+        lastProactiveSendAt: scoreLastSendAt,
+        sentThisHour: scoreThisHour,
+        sentToday: scoreSends.length,
+        config: config.decision,
+        ...(config.timezone.user === '' ? {} : { timeZone: config.timezone.user }),
+      });
+      // `utility`'s shadow state: a would-be send is unanswered until the
+      // engagement window passes or the user speaks after it.
+      const shadowUtility =
+        ledger?.utilityState(
+          session.id,
+          now,
+          config.outcomes.engagementWindowHours * 3_600_000,
+          clocks.lastUserMessageAt,
+        ) ?? { openOutreach: false, unansweredStreak: 0 };
+      const shadowVerdict = evaluateUtility({
+        now,
+        clocks,
+        reciprocity: { ...reciprocity, unansweredStreak: shadowUtility.unansweredStreak },
+        silence,
+        utility: config.decision.utility,
+        decision: config.decision,
+        timeZone: config.timezone.user,
+        jitterSeed: session.id,
+        sentThisHour: scoreThisHour,
+        sentToday: scoreSends.length,
+        openOutreach: shadowUtility.openOutreach,
+        ...this.#momentQuality(session.id, now),
+        ...(subject === undefined ? {} : { subject }),
+        ...(intentSends === undefined ? {} : { intentSends }),
+      });
+      try {
+        if (shadowVerdict.kind === 'send') {
+          ledger?.recordUtilitySend(session.id, now);
+          this.#deps.shadow?.append({
+            type: 'would-send',
+            at: now,
+            sessionId: session.id,
+            intent: shadowVerdict.intent,
+            utility: shadowVerdict.utility,
+            threshold: shadowVerdict.breakdown.threshold,
+            actualOutcome: scoreDecision.outcome,
+            scoreValue: scoreDecision.score,
+          });
+        } else if (scoreDecision.outcome === 'generate') {
+          // The other half of the disagreement: `score` would have spoken and the
+          // utility policy held back. Recording only utility's sends would make
+          // its restraint — the thing a switch trades on — invisible.
+          this.#deps.shadow?.append({
+            type: 'score-only',
+            at: now,
+            sessionId: session.id,
+            utilityReason: shadowVerdict.reason,
+            ...(shadowVerdict.kind === 'wait'
+              ? { utility: shadowVerdict.breakdown.utility, threshold: shadowVerdict.breakdown.threshold }
+              : {}),
+            scoreValue: scoreDecision.score,
+          });
+        }
+        // A `generate` is only a would-be send if the caps allowed it: `decide`
+        // already folded cooldown/hourly/daily into `outcome`, so record exactly
+        // when it said `generate`.
+        if (scoreDecision.outcome === 'generate') ledger?.recordScoreSend(session.id, now);
+      } catch {
+        // A shadow stream must never break a heartbeat.
+      }
+      return;
+    }
+
     if (verdict.kind !== 'send') {
       // `wait` and `none` both mean "no LLM spend this tick", and both are the
       // normal answer on most ticks. Only a hard veto is worth an event: the
@@ -570,36 +669,6 @@ export class Heartbeat {
       return;
     }
 
-    if (config.decision.policy === 'utility-shadow') {
-      // A dry run: record what `utility` would have sent and end the tick. The
-      // `score` policy's tick is replaced, not doubled, so the comparison a
-      // shadow run exists for is recorded here instead: what would `score` have
-      // said at this same moment? `decide` is pure arithmetic and spends nothing.
-      const scoreOutcome = decide({
-        emotion,
-        now,
-        lastMessageAt: session.lastActivityAt,
-        lastProactiveSendAt: counters.lastSendAt,
-        sentThisHour: counters.sentThisHour,
-        sentToday: counters.sentToday,
-        config: config.decision,
-        ...(config.timezone.user === '' ? {} : { timeZone: config.timezone.user }),
-      }).outcome;
-      try {
-        this.#deps.shadow?.append({
-          type: 'would-send',
-          at: now,
-          sessionId: session.id,
-          intent: verdict.intent,
-          utility: verdict.utility,
-          threshold: verdict.breakdown.threshold,
-          actualOutcome: scoreOutcome,
-        });
-      } catch {
-        // A shadow stream must never break a heartbeat.
-      }
-      return;
-    }
 
     // The deterministic policy said send. The gate may still refuse it — that is
     // the direction the gate exists for — and a refusal costs no LLM call beyond

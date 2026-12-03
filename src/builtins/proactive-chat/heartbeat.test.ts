@@ -2042,6 +2042,132 @@ describe('Heartbeat (per-session pipeline)', () => {
       expect(h.sent).toHaveLength(0);
     });
 
+    it('records the other half: score would speak and utility declines', async () => {
+      // `score`'s intensity is saturated and its silence factor at 30 min is 0.3,
+      // so with `sendThreshold: 0.1` it generates at 15:00 (window fitness 0.6).
+      // `utility` at the same instant waits for the 18:00 window inside the
+      // lookahead horizon. Without this line the stream could only ever show the
+      // ticks utility spoke on, making its restraint invisible.
+      const shadow: Array<Record<string, unknown>> = [];
+      const h = makeHarness({
+        slice: {
+          decision: {
+            policy: 'utility-shadow',
+            sendThreshold: 0.1,
+            holdThreshold: 0.05,
+            quietHours: { start: '23:30', end: '07:00' },
+            timeWindows: [
+              { startMinute: 7 * 60, endMinute: 9 * 60, fitness: 1 },
+              { startMinute: 9 * 60, endMinute: 12 * 60, fitness: 0.6 },
+              { startMinute: 12 * 60, endMinute: 18 * 60, fitness: 0.6 },
+              { startMinute: 18 * 60, endMinute: 22 * 60, fitness: 1 },
+            ],
+            utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 0 },
+          },
+        },
+        startMs: atLocal(15, 0),
+        shadow: { append: (event) => shadow.push(event as never) },
+      });
+      const session = h.userSession('hi');
+      const last = session.messages[0];
+      if (last) last.timestamp = atLocal(15, 0) - 30 * 3_600_000;
+      session.lastActivityAt = atLocal(15, 0) - 30 * 3_600_000;
+
+      await h.tick(session, atLocal(15, 0));
+
+      expect(shadow).toHaveLength(1);
+      expect(shadow[0]).toMatchObject({
+        type: 'score-only',
+        sessionId: session.id,
+        utilityReason: 'better_moment_ahead',
+      });
+      expect(typeof shadow[0]?.['scoreValue']).toBe('number');
+      // Still a dry run.
+      expect(h.sent).toHaveLength(0);
+      expect(h.llm.complete).not.toHaveBeenCalled();
+    });
+
+    it('records nothing on a tick where both policies stay quiet', async () => {
+      const shadow: unknown[] = [];
+      const h = makeHarness({
+        slice: {
+          decision: {
+            policy: 'utility-shadow',
+            sendThreshold: 0.95,
+            holdThreshold: 0.9,
+            quietHours: { start: '23:30', end: '07:00' },
+            utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 0 },
+          },
+        },
+        startMs: atLocal(15, 0),
+        shadow: { append: (event) => shadow.push(event) },
+      });
+      const session = h.userSession('hi');
+      const last = session.messages[0];
+      if (last) last.timestamp = atLocal(15, 0) - 30 * 3_600_000;
+      session.lastActivityAt = atLocal(15, 0) - 30 * 3_600_000;
+
+      await h.tick(session, atLocal(15, 0));
+
+      // Silence is not a disagreement; logging every quiet heartbeat would bury
+      // the lines the report exists to read.
+      expect(shadow).toHaveLength(0);
+    });
+
+    it('counts would-be sends, not ticks above the threshold', async () => {
+      // The defect this pins: a shadow run never writes the real send log and
+      // never records a delivery, so reading those stores made every heartbeat
+      // look like a fresh opportunity. `score` then banded `generate` on every
+      // tick (its cooldown and caps live in `evaluateGuardrails`) and `utility`
+      // never saw `outreach_pending` — a 4-day run reported 2,155 would-be sends
+      // where the real policy made 24. The shadow ledger simulates each policy's
+      // own post-send bookkeeping; without it these counts scale with the
+      // heartbeat rate, which is exactly what the ratios below catch.
+      const shadow: Array<Record<string, unknown>> = [];
+      const slice = {
+        decision: {
+          policy: 'utility-shadow',
+          sendThreshold: 0.6,
+          holdThreshold: 0.3,
+          maxPerHour: 2,
+          maxPerDay: 8,
+          cooldownMinutes: 30,
+          noSendAfterActivityMinutes: 5,
+          quietHours: { start: '23:30', end: '07:00' },
+          utility: { lookaheadMinutes: 180, margin: 0.05, jitterMinutes: 0 },
+        },
+      };
+      const h = makeHarness({
+        slice,
+        startMs: atLocal(9, 0),
+        shadow: { append: (event) => shadow.push(event as never) },
+      });
+      const session = h.userSession('hi');
+      const last = session.messages[0];
+      if (last) last.timestamp = atLocal(9, 0);
+      session.lastActivityAt = atLocal(9, 0);
+
+      // Four days at a 60 s heartbeat: 5,760 ticks.
+      const start = atLocal(9, 0);
+      for (let now = start; now <= start + 4 * 24 * 3_600_000; now += 60_000) {
+        await h.tick(session, now);
+      }
+
+      const would = shadow.filter((line) => line['type'] === 'would-send');
+      const scoreOnly = shadow.filter((line) => line['type'] === 'score-only');
+      // `score`'s would-be sends are bounded by its daily cap, not by the tick
+      // count. Eight a day for four days is the ceiling; without the shadow ledger
+      // this was 1,440 lines in the same window.
+      expect(scoreOnly.length).toBeLessThanOrEqual(8 * 4 + 1);
+      expect(scoreOnly.length).toBeGreaterThan(0);
+      // `utility`'s are bounded by `outreach_pending` and the 24 h engagement
+      // window, so a handful at most — not 2,155.
+      expect(would.length).toBeLessThanOrEqual(8);
+      // And the two are on the same footing: neither count is a multiple of the
+      // tick rate.
+      expect(would.length + scoreOnly.length).toBeLessThan(100);
+    });
+
     it('never records a send it would not have made', async () => {
       const shadow: unknown[] = [];
       const h = makeHarness({

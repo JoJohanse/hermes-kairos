@@ -42,7 +42,9 @@ what to say.
 | Three conversation clocks (`clocks.ts`) | done |
 | Reciprocity + adaptive silence threshold (`reciprocity.ts`) | done |
 | Utility policy with lookahead and jitter (`policy-utility.ts`) | done |
-| Shadow stream (`policy-shadow.jsonl`) | done |
+| Shadow stream (`policy-shadow.jsonl`) | done (phase 4: two-sided — `would-send` + `score-only`) |
+| Shadow comparison (`npm run shadow`) | done (phase 4) |
+| Paired acceptance (`npm run acceptance`) | done (phase 4) |
 | Snapshot v2 + v1 migration | done (phase 2 fields are optional in the same v2 envelope; dormant-session retention deferred) |
 | Message provenance (`Message.metadata`, bridge `turn-end`) | done |
 | Outcome feedback stream (`jev-outcomes.jsonl`) | done |
@@ -97,7 +99,7 @@ plugin stops at the decision and emits `proactive:delegate` instead (see
 | Policy | Behavior |
 | --- | --- |
 | `score` (default) | The arithmetic score and its HOLD band, exactly as documented below. Byte-identical to the pre-policy plugin; the utility modules are never entered. |
-| `utility-shadow` | A dry run of the utility policy: it evaluates, appends what it *would* have sent to `policy-shadow.jsonl` — together with what `score`'s arithmetic would have decided at the same moment — then stops. **It delivers nothing at all** — no send, no send slot, no LLM call, and the `score` tick does not run. Use it to observe what `utility` would do; it is not "production with logging". |
+| `utility-shadow` | A dry run of the utility policy: it evaluates, appends the *disagreement* to `policy-shadow.jsonl` — `would-send` when it would have spoken (with what `score` would have banded at the same moment), `score-only` when `score` would have spoken and it would not — then stops. **It delivers nothing at all** — no send, no send slot, no LLM call, and the `score` tick does not run. Use it to observe what `utility` would do; it is not "production with logging". |
 | `utility` | The utility policy decides. The HOLD band and `DelayedQueue` are not used; `wait` is a decision the next tick re-evaluates. Phase 1's only intent is `resume`. |
 
 `score` is unchanged by any of this: the utility branch is only entered when
@@ -591,17 +593,54 @@ to restore.
 
 `stimuli` is the list of transcript message ids fed to the model (provenance).
 
-The `utility-shadow` policy additionally appends `{type: 'would-send', at,
-sessionId, intent, utility, threshold, actualOutcome}` to
+The `utility-shadow` policy additionally appends to
 `<storage.dataDir>/policy-shadow.jsonl` (ids and numbers only, never text; 512
-KiB rotates to the last 2000 lines). `actualOutcome` is what the `score`
-arithmetic would have banded at that same moment (`decide` is pure and spends
-nothing), so one file answers "would the two policies have disagreed here?". It
-is deliberately its own stream, not a row in `jev-audit.jsonl`: a shadow row is
-neither a judgment nor a send, and keeping them apart lets a comparison run be
-read without re-teaching every consumer to filter. Only the ticks where
-`utility` wanted to send are recorded — logging every quiet tick would bury the
-question.
+KiB rotates to the last 2000 lines). **Only disagreements are recorded**, in two
+shapes:
+
+- `{type: 'would-send', at, sessionId, intent, utility, threshold, actualOutcome, scoreValue?}`
+  — `utility` wanted to speak; `actualOutcome` is what the `score` arithmetic
+  would have banded at that same moment (`decide` is pure and spends nothing).
+- `{type: 'score-only', at, sessionId, utilityReason, utility?, threshold?, scoreValue}`
+  — `score` would have generated and `utility` held back, with the reason
+  (`better_moment_ahead`, `silence_below_threshold`, …). Without this line the
+  stream could only show the ticks `utility` spoke on, so its *restraint* — the
+  property a switch trades on — would be invisible.
+
+A quiet tick both policies agree on is not a line: logging every heartbeat would
+bury the signal. The stream is deliberately its own file, not a row in
+`jev-audit.jsonl`: a shadow row is neither a judgment nor a send, and keeping
+them apart lets a comparison run be read without re-teaching every consumer to
+filter.
+
+`npm run shadow -- --data-dir <dir> [--since <iso> --until <iso>]` reads that
+file and writes a comparison to `<dataDir>/reports/shadow-<stamp>.{json,md}`:
+how many sends each policy would have made, by intent and by session, and why
+`utility` declined. Without `--since/--until` the per-day rates divide by the
+first-to-last line span, which is a disagreement span rather than the run
+duration; the report says which it used. It reports
+**intrusiveness only**. A shadow run sends nothing, so no one can answer — a
+response rate from this data would be invented. That half is measured by
+`npm run acceptance`, which runs the same scripted user (answers only the day's
+first outreach) through both policies:
+
+| Profile | Policy | Sends/day | Answered | Median reply |
+| --- | --- | --- | --- | --- |
+| A1 (1 week) | `score` | 2.00 | 100.0% | 4 min |
+| A1 (1 week) | `utility` | 1.43 | 88.9% | 4 min |
+| A2 (4 weeks) | `score` | 2.00 | 100.0% | 4 min |
+| A2 (4 weeks) | `utility` | 1.61 | 81.8% | 4 min |
+
+The model answers only inside 07:00-22:00 UTC and only when the last *answered*
+outreach is at least 8 h old — a spacing rule, not a per-day quota, so neither
+policy wins by construction. **This is not a pass**: `utility` is quieter but
+answers less often. For a user who always replies, its reciprocity loop shortens
+the threshold past the spacing floor, so some contacts land on a user who was
+just contacted. That is a real risk to fix before switching, and it is why the
+default policy stays `score`. Switch with `decision.policy: "utility"` when your
+own shadow data supports it, and mind that the two arms are compared on the
+same FIFO resolution rule — the median is a like-for-like figure, not a true
+reply time.
 
 ## Configuration
 
@@ -692,7 +731,8 @@ still apply at use time).
 | `clocks.ts` | The three conversation clocks for the `utility` policy (pure) |
 | `reciprocity.ts` | Reciprocity state, adaptive silence threshold, back-off and mute (pure) + in-memory store |
 | `policy-utility.ts` | The `utility` policy: eligibility, lookahead, jitter, `UtilityDecision` (pure) |
-| `policy-shadow.ts` | `utility-shadow` would-send stream (`policy-shadow.jsonl`, rotating) |
+| `policy-shadow.ts` | `utility-shadow` disagreement stream (`policy-shadow.jsonl`, rotating) |
+| `policy-comparison.ts` | Pure: summarise the shadow stream into an intrusiveness comparison |
 | `gate-memo.ts` | Per-session memory of the last gate judgment: state fingerprint, interval, reused verdict (pure) |
 | `delegate.ts` | Phase-1 delegate directive template (pure; still used by `score`) |
 | `digest.ts` | Conversation digest: scheduler, prompt, strict-JSON parser with the evidence gate (pure) |

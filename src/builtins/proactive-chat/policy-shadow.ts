@@ -21,11 +21,11 @@ export const DEFAULT_POLICY_SHADOW_MAX_BYTES = 512 * 1024;
 /** Default number of trailing lines retained after rotation. */
 export const DEFAULT_POLICY_SHADOW_KEEP_LINES = 2000;
 
-/** One line: a send the utility policy would have made.
+/**
+ * A tick where the utility policy would have sent.
  *
- * The `wait` / `none` outcomes are not recorded — a shadow run's question is
- * "did it want to speak when we also spoke", and logging every quiet tick would
- * bury it.
+ * `actualOutcome` is what `score`'s arithmetic would have banded at the same
+ * instant, so the line already says whether the two agree.
  */
 export interface PolicyShadowEvent {
   type: 'would-send';
@@ -37,11 +37,39 @@ export interface PolicyShadowEvent {
   threshold: number;
   /** What the shipping policy actually did on that tick. */
   actualOutcome: 'generate' | 'hold' | 'skip';
+  /** `score`'s arithmetic at the same instant, so the magnitudes can be compared. */
+  scoreValue?: number;
 }
+
+/**
+ * The other half of the disagreement: a tick where `score` would have spoken and
+ * the utility policy would not.
+ *
+ * Without this the stream could only answer "when utility speaks, would score
+ * have too?", which makes utility's restraint invisible — exactly the property a
+ * switch is supposed to trade on. Only *disagreements* are recorded here: a quiet
+ * tick both policies agree on is not worth a line, and logging every heartbeat
+ * would bury the signal (the same reason `wait`/`none` are not recorded above).
+ */
+export interface PolicyShadowDeclinedEvent {
+  type: 'score-only';
+  at: number;
+  sessionId: string;
+  /** Why the utility policy declined (`wait`/`none` reason: `better_moment_ahead`, …). */
+  utilityReason: string;
+  /** Utility's value at `now`, when the policy got far enough to compute one. */
+  utility?: number;
+  threshold?: number;
+  /** `score`'s arithmetic — it would have banded `generate`. */
+  scoreValue: number;
+}
+
+/** One line of the shadow stream. */
+export type PolicyShadowLine = PolicyShadowEvent | PolicyShadowDeclinedEvent;
 
 /** Minimal append-only sink. */
 export interface PolicyShadowSink {
-  append(event: PolicyShadowEvent): void;
+  append(event: PolicyShadowLine): void;
 }
 
 /** Options for {@link PolicyShadowLog}. */
@@ -75,7 +103,7 @@ export class PolicyShadowLog implements PolicyShadowSink {
     return this.#log.path;
   }
 
-  append(event: PolicyShadowEvent): void {
+  append(event: PolicyShadowLine): void {
     this.#log.append(event);
   }
 

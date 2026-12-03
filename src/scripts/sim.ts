@@ -68,6 +68,14 @@ export interface SimOptions {
   activityEchoMs?: number;
   /** The user replies this long after every outreach. */
   replyAfterOutreachMs?: number;
+  /**
+   * A reactive user: decide per outreach whether (and how fast) they answer.
+   * Takes precedence over `replyAfterOutreachMs` when set. This is what makes
+   * intrusiveness *cost* something — a fixed "always reply" model can never show
+   * that a noisier policy is worse, because it answers everything. A factory, so
+   * two runs never share the model's memory (see {@link SimReplyModelFactory}).
+   */
+  replyModel?: SimReplyModelFactory;
   /** Further user messages, as offsets from the first one. */
   replyOffsetsMs?: number[];
   /** Gate mode: off (plain `score`), or `llm` answering one fixed verdict. */
@@ -129,6 +137,26 @@ export interface SimOtherActivity {
   kind: 'busy' | 'boundary';
 }
 
+/** What one outreach's answer looks like. */
+export interface SimReply {
+  /** How long after the outreach the user answers; `undefined` means they do not. */
+  afterMs?: number;
+}
+
+/** A scripted user's reaction to one outreach, by its 1-based index. */
+export type SimReplyModel = (outreachIndex: number, at: number) => SimReply;
+
+/**
+ * A *factory* for a reply model, not a model.
+ *
+ * A user model that remembers what it has already been sent (an attention
+ * budget) is stateful, and one instance shared between two runs leaks that state
+ * across them: the first run's outreach times silently decide the second run's
+ * replies. `runSimulation` calls the factory once per run so each simulation
+ * starts from a fresh user.
+ */
+export type SimReplyModelFactory = () => SimReplyModel;
+
 /** What a simulation produced. */
 export interface SimResult {
   sends: number;
@@ -145,6 +173,22 @@ export interface SimResult {
   maxQueue: number;
   /** Sends whose intent was not the `resume` fallback. */
   candidateSends: number;
+  /**
+   * How the outcome stream resolved each delivery.
+   *
+   * IMPORTANT — the attribution is FIFO, exactly like the plugin's
+   * `OutcomeTracker`: a user message resolves the session's **earliest**
+   * unresolved delivery, not necessarily the one it was answering. With two
+   * sends a day, a reply to the 07:00 message can therefore be booked against the
+   * previous evening's 18:00 one. `engaged`/`ignored` are counts of *resolution
+   * lines*, not of "the user answered that particular outreach", and the latency
+   * figures inherit the same skew. Used by the paired acceptance run only as a
+   * like-for-like comparison between two policies measured the same way.
+   */
+  engaged: number;
+  ignored: number;
+  /** Every `resolved` outcome the run produced, in order (for latency stats). */
+  resolutions: { outcome: 'engaged' | 'ignored'; latencyMs: number }[];
 }
 
 /** The numbers a scenario must reproduce. */
@@ -236,6 +280,9 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
     heldEvents: 0,
     maxQueue: 0,
     candidateSends: 0,
+    engaged: 0,
+    ignored: 0,
+    resolutions: [],
   };
 
   // Reciprocity is driven by the outcome stream: a delivery stays open until the
@@ -292,13 +339,17 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
 
   /** Record a resolution, exactly as the plugin's `applyResolution` would. */
   const resolve = (deliveredAt: number, engaged: boolean, at: number): void => {
+    const latencyMs = Math.max(0, at - deliveredAt);
+    result.resolutions.push({ outcome: engaged ? 'engaged' : 'ignored', latencyMs });
+    if (engaged) result.engaged += 1;
+    else result.ignored += 1;
     reciprocity.set(
       session.id,
       applyOutcome(
         reciprocity.get(session.id),
         {
           outcome: engaged ? 'engaged' : 'ignored',
-          latencyMs: Math.max(0, at - deliveredAt),
+          latencyMs,
           resolvedAt: at,
         },
         reciprocityConfig,
@@ -361,6 +412,9 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
     rhythmStore.restore(session.id, { counts, samples: total, updatedAt: startAt });
   }
   const activity = new ActivityWindow();
+  // One user per run: the model remembers when it last answered, and sharing it
+  // across runs would let one run's outreach times decide another's replies.
+  const replyModel = options.replyModel?.();
 
   const heartbeat = new Heartbeat({
     config,
@@ -475,7 +529,14 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
         if (intent !== 'resume') result.candidateSends += 1;
         // The `delivered` line is written through `outcomes.recordDelivered`.
         if (options.activityEchoMs !== undefined) echoes.push(now + options.activityEchoMs);
-        if (options.replyAfterOutreachMs !== undefined) replies.push(now + options.replyAfterOutreachMs);
+        // A reactive model answers each outreach on its own terms; the fixed-offset
+        // option is the degenerate "always answer" case.
+        if (replyModel !== undefined) {
+          const reply = replyModel(result.sends, now);
+          if (reply.afterMs !== undefined) replies.push(now + reply.afterMs);
+        } else if (options.replyAfterOutreachMs !== undefined) {
+          replies.push(now + options.replyAfterOutreachMs);
+        }
       } else if (topic === 'proactive:held') {
         result.heldEvents += 1;
       }
