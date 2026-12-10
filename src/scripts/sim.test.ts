@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { formatSimReport, runSimSuite, runSimulation, SIM_SCENARIOS, checkScenario } from './sim.js';
+import {
+  checkScenario,
+  formatSimReport,
+  minGapHours,
+  runSimulation,
+  runSimSuite,
+  SIM_SCENARIOS,
+} from './sim.js';
 
 const scenario = (id: string) => {
   const found = SIM_SCENARIOS.find((entry) => entry.id === id);
@@ -47,10 +54,26 @@ describe('baseline simulation (npm run sim)', () => {
     }
 
     const always = await runSimulation(scenario('U2').startAt, scenario('U2').options);
-    // A user who always answers converges to the ~6h floor: about three a day.
+    // A user who always answers converges to the 8h floor: at most three a day,
+    // never closer than 8h. Phase 5 replaced the old contract ("about three a
+    // day at ~6h") — that cadence was the overshoot itself, since a 6h send
+    // always landed inside the user model's 8h spacing floor and was ignored.
+
+    // Rhythm: pin the first five so the cadence is legible without hand-
+    // converting a gap that crosses a day or week boundary.
+    expect(always.sendTimes.slice(0, 5)).toEqual([
+      'Tue 09:10', 'Wed 07:00', 'Wed 19:00', 'Thu 07:00', 'Thu 18:00',
+    ]);
+
+    // The load-bearing assertion (I5): the floor is a *spacing* invariant, so
+    // measure the gap from the numeric stamps.
+    expect(minGapHours(always)).toBeGreaterThanOrEqual(8);
+
+    // A weak corollary, kept for readability only: 8h spacing rules out five
+    // sends inside any rolling 24h. It carries no detection duty — `perDay`
+    // alone would let a 37-send overshoot (2.64/day) through.
     const perDay = always.sends / scenario('U2').options.days;
-    expect(perDay).toBeGreaterThan(2);
-    expect(perDay).toBeLessThan(4);
+    expect(perDay).toBeLessThanOrEqual(3);
   }, 90_000);
 
   it('sends a digest candidate with its intent, and ranks deterministically (phase 2)', async () => {

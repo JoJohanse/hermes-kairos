@@ -322,4 +322,4 @@ frequencyLimit = max(0.1, 1 - sentThisHour / maxPerHour)
 都一模一样。这个分数感知不到用户做了什么；可选的 `decision.policy: "utility"`
 策略能（见 [`docs/proactive-optimization-design.md`](docs/proactive-optimization-design.md)），
 `npm run sim` 的 U1/U2 场景把它固定下来：从不回复的用户 4 周只收到 2 条，
-每次都回复的用户收敛到每天约 3 条。
+每次都回复的用户每天至多 3 条，间隔 ≥8h。

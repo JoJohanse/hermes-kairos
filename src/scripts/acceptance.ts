@@ -221,18 +221,22 @@ export interface AcceptanceExpectation {
 export const ACCEPTANCE_EXPECTATIONS: Readonly<Record<string, AcceptanceExpectation>> = {
   A1: {
     scoreSends: 14,
-    utilitySends: 10,
-    // Honest outcome of the spacing model: utility is quieter (1.43/day vs 2.00)
-    // but its reciprocity loop drives it inside the 8h floor, so fewer of its
-    // contacts land on a receptive user. That is the trade the acceptance run
-    // exists to expose, not a pass to celebrate.
-    utilityResponseRateAtLeastScore: false,
+    utilitySends: 12,
+    // Phase 5: the reciprocity floor now holds `utility` at ≥8h, so it no
+    // longer spends a cycle being ignored inside the user model's 8h spacing
+    // floor. Both halves of §8.2 now hold — 12 sends / 1.71/day / 100% vs
+    // 14 / 2.00 / 100% — at the cost of the old "quieter" selling point:
+    // 1.71 is close to 2.00, so the claim is now "no discount on response
+    // rate", not "quieter".
+    utilityResponseRateAtLeastScore: true,
     utilityNoNoisierThanScore: true,
   },
   A2: {
     scoreSends: 56,
-    utilitySends: 45,
-    utilityResponseRateAtLeastScore: false,
+    utilitySends: 54,
+    // Same mechanism at the high-engagement profile: 54 sends / 1.93/day /
+    // 100% vs 56 / 2.00 / 100%. Still under the 2.00 ceiling, but only just.
+    utilityResponseRateAtLeastScore: true,
     utilityNoNoisierThanScore: true,
   },
 };

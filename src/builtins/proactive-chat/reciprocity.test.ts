@@ -27,6 +27,7 @@ import {
   type ReciprocityState,
   type SilenceThresholdConfig,
 } from './reciprocity.js';
+import { DEFAULT_RECIPROCITY } from './config.js';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -210,6 +211,39 @@ describe('silenceThresholdMs', () => {
     });
     expect(Number.isFinite(ms)).toBe(true);
     expect(ms).toBeGreaterThanOrEqual(0);
+  });
+
+  // Phase 5 (invariant I1). The default floor is what keeps the most engaged
+  // user — who converges on `base × 0.25 = 6h` — from slipping under the user
+  // model's own 8h spacing floor. It is pinned here as well as end-to-end, so
+  // that reverting the default is caught at the pure-function layer too,
+  // independently of any scenario that happens to exercise it.
+  //
+  // Deliberately reads `DEFAULT_RECIPROCITY`, not the local `SILENCE` above:
+  // `SILENCE` pins `minSilenceHours: 4` as a fixture, so asserting against it
+  // would test the fixture instead of the default.
+  it('keeps the default floor at 8h for every state (I1)', () => {
+    const floorHours = DEFAULT_RECIPROCITY.minSilenceHours;
+    expect(floorHours).toBeGreaterThanOrEqual(8);
+
+    for (const engageEwma of [0, 0.1, 0.25, 0.5, 0.75, 0.8333, 0.9, 1]) {
+      for (const unansweredStreak of [0, 1, 2, 3, 30]) {
+        const state: ReciprocityState = {
+          ...INITIAL_RECIPROCITY,
+          engageEwma,
+          unansweredStreak,
+        };
+        const ms = silenceThresholdMs(state, DEFAULT_RECIPROCITY);
+        expect(ms).toBeGreaterThanOrEqual(floorHours * HOUR);
+        expect(ms).toBeGreaterThanOrEqual(8 * HOUR);
+      }
+    }
+  });
+
+  it('holds the default engaged user above 8h, not at the 6h convergence point (I5)', () => {
+    const engaged = repeat(INITIAL_RECIPROCITY, 40, 'engaged', 30_000);
+    // `base × 0.25` would be 6h; the default floor must bind instead.
+    expect(hours(silenceThresholdMs(engaged, DEFAULT_RECIPROCITY))).toBeGreaterThanOrEqual(8);
   });
 });
 

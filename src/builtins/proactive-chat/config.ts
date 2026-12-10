@@ -77,7 +77,7 @@ export const DEFAULT_UTILITY: ProactiveUtilityConfig = {
 /** Default adaptive silence threshold (design doc §6.4.2). */
 export const DEFAULT_RECIPROCITY: ProactiveReciprocityConfig = {
   baseSilenceHours: 24,
-  minSilenceHours: 4,
+  minSilenceHours: 8,
   maxSilenceHours: 168,
   maxUnanswered: 2,
   ewmaAlpha: 0.3,

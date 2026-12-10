@@ -254,7 +254,7 @@ average alone (one reply says "still here", not "always answers").
 ```
 factor           = clamp(2 × (1 − engageEwma), 0.25, 2)      // prior 0.5 ⇒ 1.0
 silenceThreshold = clamp(baseSilenceHours × factor × 2^unansweredStreak,
-                         minSilenceHours, maxSilenceHours)    // 24 × [0.25,2] × 2^streak, clamped 4…168h
+                         minSilenceHours, maxSilenceHours)    // 24 × [0.25,2] × 2^streak, clamped 8…168h
 ```
 
 An `engaged` outcome teaches a latency-weighted target (`1 − latency/window`,
@@ -283,8 +283,10 @@ memory) but can only *refuse* a send the arithmetic already chose — `initiate`
 is what it needs to agree.
 
 Simulation: `npm run sim` scenario U1 (a user who never answers) sends 2 in 4
-weeks; U2 (a user who answers 5 minutes after every outreach) converges to the
-~6h floor — 37 sends in 2 weeks, about three a day.
+weeks; U2 (a user who answers 5 minutes after every outreach) has the 8h floor
+bind — 26 sends in 2 weeks, at most three a day. Once the floor binds, the
+cadence is set by the 07:00/18:00 windows rather than by the threshold, so the
+sends land 11h and 13h apart, alternating, at those window edges.
 
 ### Delivery modes
 
@@ -627,20 +629,26 @@ first outreach) through both policies:
 | Profile | Policy | Sends/day | Answered | Median reply |
 | --- | --- | --- | --- | --- |
 | A1 (1 week) | `score` | 2.00 | 100.0% | 4 min |
-| A1 (1 week) | `utility` | 1.43 | 88.9% | 4 min |
+| A1 (1 week) | `utility` | 1.71 | 100.0% | 4 min |
 | A2 (4 weeks) | `score` | 2.00 | 100.0% | 4 min |
-| A2 (4 weeks) | `utility` | 1.61 | 81.8% | 4 min |
+| A2 (4 weeks) | `utility` | 1.93 | 100.0% | 4 min |
 
 The model answers only inside 07:00-22:00 UTC and only when the last *answered*
 outreach is at least 8 h old — a spacing rule, not a per-day quota, so neither
-policy wins by construction. **This is not a pass**: `utility` is quieter but
-answers less often. For a user who always replies, its reciprocity loop shortens
-the threshold past the spacing floor, so some contacts land on a user who was
-just contacted. That is a real risk to fix before switching, and it is why the
-default policy stays `score`. Switch with `decision.policy: "utility"` when your
-own shadow data supports it, and mind that the two arms are compared on the
-same FIFO resolution rule — the median is a like-for-like figure, not a true
-reply time.
+policy wins by construction. **Both criteria now hold**: `utility` answers at
+least as often as `score`, at a rate no higher. Phase 5 raised the reciprocity
+floor from 4h to 8h; for a user who always replies, the loop no longer pushes
+outreach inside the 8h spacing floor, so it stops spending a cycle being ignored
+— 1.71 vs 2.00 on A1, 1.93 vs 2.00 on A2.
+
+The cost of that fix is that `utility` is no longer meaningfully quieter —
+1.93 vs 2.00 is near parity, so its selling point is "no discount on response
+rate", not "quieter". **The default policy still does not change.** Phase 5
+removed the mechanism argument against switching but nothing else: `decision.policy`
+remains `score`, and switching stays an explicit per-user configuration choice.
+Switch with `decision.policy: "utility"` when your own shadow data supports it,
+and mind that the two arms are compared on the same FIFO resolution rule — the
+median is a like-for-like figure, not a true reply time.
 
 ## Configuration
 
@@ -662,7 +670,7 @@ reply time.
         "policy": "score",
         "reciprocity": {
           "baseSilenceHours": 24,
-          "minSilenceHours": 4,
+          "minSilenceHours": 8,
           "maxSilenceHours": 168,
           "maxUnanswered": 2,
           "ewmaAlpha": 0.3,
@@ -706,7 +714,7 @@ Fields added for the `utility` policy:
 | --- | --- | --- |
 | `decision.policy` | `"score"` | `score` / `utility-shadow` / `utility` |
 | `decision.reciprocity.baseSilenceHours` | `24` | threshold at the neutral prior (`engageEwma 0.5`) |
-| `decision.reciprocity.minSilenceHours` | `4` | lower clamp |
+| `decision.reciprocity.minSilenceHours` | `8` | lower clamp |
 | `decision.reciprocity.maxSilenceHours` | `168` | upper clamp |
 | `decision.reciprocity.maxUnanswered` | `2` | consecutive unanswered deliveries at which `resume` stops |
 | `decision.reciprocity.ewmaAlpha` | `0.3` | EWMA step, must be in `(0, 1]` |

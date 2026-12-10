@@ -200,7 +200,7 @@ export function reciprocityFactor(engageEwma: number): number {
  * `base × factor`, then doubled once per consecutive unanswered delivery, then
  * clamped. A user who never answers therefore gets at most `maxSilenceHours`
  * between greetings, and a user who always answers within minutes converges on
- * `base × 0.25` (6h with the defaults).
+ * `base × 0.25` (8h with the defaults — the floor binds above base × 0.25).
  */
 export function silenceThresholdMs(
   state: ReciprocityState,

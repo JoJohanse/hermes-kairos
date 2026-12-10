@@ -25,7 +25,7 @@ const RESOLVED_DEFAULTS = {
     policy: 'score',
     reciprocity: {
       baseSilenceHours: 24,
-      minSilenceHours: 4,
+      minSilenceHours: 8,
       maxSilenceHours: 168,
       maxUnanswered: 2,
       ewmaAlpha: 0.3,

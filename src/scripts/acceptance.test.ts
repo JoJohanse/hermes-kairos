@@ -94,6 +94,7 @@ describe('checkAcceptance', () => {
       result: {
         sends,
         sendTimes: [],
+        sendTimestamps: [],
         sendIntents: [],
         firstSend: undefined,
         gateCalls: 0,

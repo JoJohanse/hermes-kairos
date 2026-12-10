@@ -1929,10 +1929,10 @@ describe('Heartbeat (per-session pipeline)', () => {
         },
       };
       const h = makeHarness({ slice: utilitySlice(), startMs: atLocal(18, 0), reciprocity });
-      const session = quietSession(h, 8);
+      const session = quietSession(h, 9);
 
       await h.tick(session, atLocal(18, 0));
-      expect(h.sent).toHaveLength(0); // 8h < the cold-start 24h
+      expect(h.sent).toHaveLength(0); // 9h < the cold-start 24h
 
       store.set(session.id, {
         engageEwma: 0.95,
@@ -1941,7 +1941,10 @@ describe('Heartbeat (per-session pipeline)', () => {
         mutedUntil: null,
       });
       await h.tick(session, atLocal(18, 0));
-      expect(h.sent).toHaveLength(1); // 8h > the engaged ~6h
+      // 9h > the engaged 8h floor. Deliberately 9h, not 8h: the engaged floor
+      // and this absence are exactly equal, so the assertion would only pass
+      // through the `>=` in `silenceElapsed` — a hair's worth of slack.
+      expect(h.sent).toHaveLength(1);
     });
 
     it('records a resolution into reciprocity and clears the streak on a user message', async () => {

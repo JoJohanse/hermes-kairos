@@ -341,4 +341,4 @@ answers each one within ten minutes (scenarios F and G). Nothing in this score
 notices what the user does; the opt-in `decision.policy: "utility"` policy does
 (see [`docs/proactive-optimization-design.md`](docs/proactive-optimization-design.md)),
 and `npm run sim` scenarios U1/U2 pin it: a user who never answers gets 2
-messages in 4 weeks, one who answers every time converges to about three a day.
+messages in 4 weeks, one who answers every time gets at most three a day, ≥8h apart.

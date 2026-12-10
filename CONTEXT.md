@@ -105,7 +105,7 @@ should use these names for modules and seams, not invented synonyms.
   (`applyUserPresence`).
 - **Adaptive silence threshold** — `clamp(baseSilenceHours ×
   clamp(2(1−engageEwma), 0.25, 2) × 2^unansweredStreak, minSilenceHours,
-  maxSilenceHours)`: a user who answers fast converges toward the ~6h floor, one
+  maxSilenceHours)`: a user who answers fast converges toward the 8h floor, one
   who is ignored doubles up to the 168h ceiling. `resume` also stops entirely
   while a delivery is unresolved (`outreach_pending`) or once the streak reaches
   `maxUnanswered`.

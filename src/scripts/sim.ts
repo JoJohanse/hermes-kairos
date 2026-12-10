@@ -162,6 +162,14 @@ export interface SimResult {
   sends: number;
   /** Every send as `Day HH:MM` (UTC). */
   sendTimes: string[];
+  /**
+   * The same sends as epoch milliseconds, in order.
+   *
+   * `sendTimes` is for eyeballing a baseline; this is for arithmetic — a
+   * cadence invariant (`minGap ≥ 8h`) cannot be measured across a day/week
+   * boundary from `Day HH:MM` strings, so the numeric stamps exist for that.
+   */
+  sendTimestamps: number[];
   /** Each send's intent, in order, so a baseline can pin what was sent. */
   sendIntents: string[];
   firstSend: string | undefined;
@@ -233,6 +241,23 @@ function timestamp(at: number): string {
 }
 
 /**
+ * Shortest gap between two consecutive sends, in hours.
+ *
+ * Lives here rather than in the test because a cadence invariant measured
+ * across day/week boundaries has to use the numeric stamps, and the
+ * `Day HH:MM` strings cannot express a gap that spans midnight or a week.
+ * Returns `Infinity` for fewer than two sends — "no gap exists" is not the
+ * same claim as "the gap is large".
+ */
+export function minGapHours(result: { sendTimestamps: number[] }): number {
+  const stamps = result.sendTimestamps;
+  if (stamps.length < 2) return Number.POSITIVE_INFINITY;
+  return Math.min(
+    ...stamps.slice(1).map((t, index) => (t - (stamps[index] ?? t)) / 3_600_000),
+  );
+}
+
+/**
  * Run one scripted simulation through the real pipeline and return what it did.
  * Deterministic: the clock only moves when the loop advances it.
  */
@@ -273,6 +298,7 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
   const result: SimResult = {
     sends: 0,
     sendTimes: [],
+    sendTimestamps: [],
     sendIntents: [],
     firstSend: undefined,
     gateCalls: 0,
@@ -522,6 +548,7 @@ export async function runSimulation(startAt: number, options: SimOptions): Promi
       if (topic === 'proactive:thought' || topic === 'proactive:delegate') {
         result.sends += 1;
         result.sendTimes.push(timestamp(now));
+        result.sendTimestamps.push(now);
         result.firstSend ??= timestamp(now);
         // The intent rides the event now, so no side channel is needed.
         const intent = (payload as { intent?: string }).intent ?? 'resume';
@@ -672,10 +699,11 @@ export const SIM_SCENARIOS: readonly SimScenario[] = [
       policy: 'utility',
       replyAfterOutreachMs: 5 * MINUTE,
     },
-    // The other half of §8.2: a user who always answers converges to the ~6h
-    // floor of the adaptive threshold — three contacts a day, at 07:00, 13:1x
-    // and 19:2x, not at a window edge.
-    expected: { sends: 37, firstSend: 'Tue 09:10' },
+    // The other half of §8.2: a user who always answers no longer slips under
+    // the user model's 8h spacing floor. The 8h floor binds, so the cadence is
+    // set by the 07:00/18:00 windows (11h/13h apart), at most three contacts a
+    // day — see the U2 contract in `sim.test.ts`.
+    expected: { sends: 26, firstSend: 'Tue 09:10' },
   },
   // Phase 2: the candidate layer. The scripted digest stands in for the model,
   // so these pin the *policy* — which candidate wins, and that a candidate send
