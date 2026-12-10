@@ -4,3 +4,4 @@ dist
 coverage
 .hermes-data/
 hermes.config.json
+.alma-snapshots
