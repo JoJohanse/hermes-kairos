@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Kernel for Autonomous Initiative and Response Orchestration System (KAIROS) — a plugin-based agent runtime.",
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "engines": {
     "node": ">=20"
   },
